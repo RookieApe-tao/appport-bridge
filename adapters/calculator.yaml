@@ -1,0 +1,76 @@
+adapter:
+  name: calculator
+  version: "1.0"
+  description: Windows 计算器（Win11 新版，XAML 控件，按钮嵌在多层容器里）
+  target:
+    window_title_contains: 计算器
+    window_class: ApplicationFrameWindow
+
+tools:
+  - name: calculate
+    description: 用计算器算 a 与 b 的四则运算（+ - * /），返回显示结果
+    params:
+      - name: a
+        type: int
+        description: 第一个整数操作数
+        required: true
+        default: null
+      - name: b
+        type: int
+        description: 第二个整数操作数
+        required: true
+        default: null
+      - name: operator
+        type: str
+        description: 运算符，+ - * / 之一，默认 +
+        required: false
+        default: +
+    returns:
+      type: json
+      description: 表达式与显示结果
+    examples:
+      - args:
+          a: 12
+          b: 34
+          operator: +
+        result_hint: '{"ok": true, "data": {"result": {"value": "显示为 46"}}}'
+    steps:
+      - action: click
+        locate:
+          automation_id: clearButton
+        as: clear
+      - action: type_text
+        text: "{{a}}{{operator}}{{b}}="
+        as: typed
+      - action: wait
+        ms: 600
+      - action: read_value
+        locate:
+          automation_id: CalculatorResults
+
+  - name: read_display
+    description: 读出计算器当前屏幕上的显示结果
+    params: []
+    returns:
+      type: json
+      description: 显示结果（通常形如「显示为 3」）
+    steps:
+      - action: read_value
+        locate:
+          automation_id: CalculatorResults
+
+  - name: clear_display
+    description: 点 C 键把计算器清零
+    params: []
+    returns:
+      type: json
+      description: 清零后的显示结果
+    steps:
+      - action: click
+        locate:
+          automation_id: clearButton
+      - action: wait
+        ms: 400
+      - action: read_value
+        locate:
+          automation_id: CalculatorResults

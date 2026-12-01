@@ -1,0 +1,68 @@
+adapter:
+  name: notepad
+  version: "1.0"
+  description: Windows 记事本（Win11 新版，RichEditD2DPT 文本区）
+  target:
+    window_title_contains: Notepad
+    window_class: Notepad
+
+tools:
+  - name: write_note
+    description: 把一段文字写进记事本正文，并回读确认写进去了
+    params:
+      - name: text
+        type: str
+        description: 要写入正文的文字
+        required: true
+        default: null
+    returns:
+      type: json
+      description: 写入使用的 method 与回读到的正文
+    examples:
+      - args:
+          text: 你好，AppPort
+        result_hint: '{"ok": true, "data": {"result": {"source": "control", "value": "你好，AppPort"}}}'
+    steps:
+      - action: set_text
+        locate:
+          control_type: Document
+        text: "{{text}}"
+        as: written
+      - action: read_value
+        locate:
+          control_type: Document
+        as: readback
+      - action: read_value
+        locate:
+          control_type: Document
+        expect:
+          value: "{{text}}"
+
+  - name: read_note
+    description: 读出记事本正文当前的全部文字
+    params: []
+    returns:
+      type: json
+      description: 正文内容与来源（control / window_snapshot）
+    steps:
+      - action: read_value
+        locate:
+          control_type: Document
+
+  - name: clear_note
+    description: 全选正文并删除，把记事本清空（会留下可撤销的空文档）
+    params: []
+    returns:
+      type: json
+      description: 清空后的正文回读
+    steps:
+      - action: press_key
+        keys: ctrl+a
+        as: select_all
+      - action: press_key
+        keys: delete
+        as: delete
+      - action: read_value
+        locate:
+          control_type: Document
+        as: after_clear
