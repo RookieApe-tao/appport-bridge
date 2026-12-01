@@ -366,10 +366,31 @@ class PywinautoBackend:
             return str(node.handle.iface_value.CurrentValue)
         except Exception:
             pass
+        # 自绘文本控件（Windows Terminal、RichEdit 等）只有 TextPattern，
+        # ValuePattern 不可用；少了这一步就只能退化成整窗快照。
+        try:
+            text = node.handle.iface_text.DocumentRange.GetText(-1)
+            if text:
+                return str(text)
+        except Exception:
+            pass
         try:
             texts = [n for n in node.handle.texts() if n]
             if texts:
                 return " ".join(texts)
+        except Exception:
+            pass
+        # 容器类控件（List / StatusBar / Table）自身没有文本，内容都在子项里。
+        try:
+            collected: list[str] = []
+            for child in node.walk():
+                if child is node:
+                    continue
+                for text in child.handle.texts() or []:
+                    if text and text not in collected:
+                        collected.append(str(text))
+            if collected:
+                return "\n".join(collected)
         except Exception:
             pass
         return None
@@ -517,6 +538,19 @@ class UiautomationBackend:
                 return str(pattern.DocumentRange.GetText(-1))
         except Exception:
             pass
+        # 容器类控件（List / StatusBar / Table）自身没有文本，内容都在子项里。
+        try:
+            collected: list[str] = []
+            for child in node.walk():
+                if child is node:
+                    continue
+                name = str(getattr(child.handle, "Name", "") or "")
+                if name and name not in collected:
+                    collected.append(name)
+            if collected:
+                return "\n".join(collected)
+        except Exception:
+            pass
         return None
 
     def focus(self, node: ControlNode) -> None:
@@ -602,24 +636,30 @@ class UiaClient:
         windows = self._call(self.backend.list_windows)
         if not windows:
             raise WindowNotFoundError("未枚举到任何顶层窗口")
-        # exact title first, then case-insensitive substring, then pid
-        for node in windows:
-            if node.name == window:
-                return node
-        lowered = window.lower()
-        for node in windows:
-            if node.name and lowered in node.name.lower():
-                return node
+        # 只给 pid 时按进程匹配，不要用空标题去撞所有窗口
+        if window and window.strip():
+            for node in windows:
+                if node.name == window:
+                    return node
+            lowered = window.lower()
+            for node in windows:
+                if node.name and lowered in node.name.lower():
+                    return node
         if pid is not None:
             for node in windows:
                 if _node_pid(self.backend, node) == pid:
                     return node
-        raise WindowNotFoundError(f"未找到标题包含 {window!r} 的窗口")
+        titles = ", ".join(repr(node.name) for node in windows[:8])
+        raise WindowNotFoundError(
+            f"未找到标题包含 {window!r} 的窗口；当前可用窗口: {titles}"
+        )
 
-    def _walk_window(self, window: str, *, pid: int | None = None) -> ControlNode:
+    def _walk_window(
+        self, window: str, *, pid: int | None = None, depth: int | None = None
+    ) -> ControlNode:
         root = self._find_window(window, pid=pid)
-        depth = self.config.inspect.max_depth
-        self._call(lambda: self.backend.load_children(root, max_depth=depth))
+        limit = self.config.locate.search_depth if depth is None else depth
+        self._call(lambda: self.backend.load_children(root, max_depth=limit))
         return root
 
     def _visible(self, node: ControlNode) -> Iterable[ControlNode]:
@@ -698,12 +738,29 @@ class UiaClient:
     def list_windows(self) -> list[dict]:
         nodes = self._call(self.backend.list_windows)
         result = []
+        seen: set[tuple] = set()
         for node in nodes:
             rect = node.rect
+            pid = _node_pid(self.backend, node)
+            # UWP/WinUI 应用的 ApplicationFrameWindow 会重复出现同一窗口
+            # （宿主窗口 + 内容窗口），按 (pid, 标题, 类名, 矩形) 去重。
+            # 标题要进 key：同一进程的多个资源管理器标签页矩形相同但标题不同。
+            key = (
+                pid,
+                node.name,
+                node.class_name,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
             result.append(
                 {
                     "title": node.name,
-                    "pid": _node_pid(self.backend, node),
+                    "pid": pid,
                     "class_name": node.class_name,
                     "control_type": node.control_type,
                     "rect": rect.to_dict(),
