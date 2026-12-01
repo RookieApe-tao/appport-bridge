@@ -21,7 +21,15 @@ from typing import Any
 from .config import Config, ConfigError, load_config
 from .tools import TOOL_DEFINITIONS, run_tool, to_input_schema
 
-__all__ = ["build_server", "main", "serve_stdio", "SCHEMAS"]
+__all__ = [
+    "McpArgumentError",
+    "build_server",
+    "handle_call_tool",
+    "list_tools_payload",
+    "main",
+    "serve_stdio",
+    "SCHEMAS",
+]
 
 SERVER_NAME = "appport-bridge"
 SERVER_VERSION = "0.1.0"
@@ -32,8 +40,66 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+class McpArgumentError(ValueError):
+    """Raised when a tool call's ``arguments`` payload is not a JSON object."""
+
+
 def _json_dumps(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _as_mapping(arguments: Any) -> dict[str, Any]:
+    if arguments is None:
+        return {}
+    if not isinstance(arguments, dict):
+        raise McpArgumentError(
+            f"arguments 必须是 JSON 对象，收到 {type(arguments).__name__}"
+        )
+    return dict(arguments)
+
+
+def list_tools_payload() -> list[Any]:
+    """Return the ``mcp.types.Tool`` list advertised by ``tools/list``."""
+    import mcp.types as types
+
+    return [
+        types.Tool(
+            name=definition["name"],
+            description=definition["description"],
+            inputSchema=SCHEMAS[definition["name"]],
+        )
+        for definition in TOOL_DEFINITIONS
+    ]
+
+
+async def handle_call_tool(
+    name: str, arguments: Any, config: Config
+) -> Any:
+    """Execute one tool call and wrap the result as ``mcp.types.CallToolResult``."""
+    import mcp.types as types
+
+    try:
+        resolved = _as_mapping(arguments)
+    except McpArgumentError as exc:
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=_json_dumps(
+                        {
+                            "ok": False,
+                            "error": {"code": "INVALID_ARGUMENT", "message": str(exc)},
+                        }
+                    ),
+                )
+            ],
+            isError=True,
+        )
+    envelope = run_tool(name, resolved, config=config)
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=_json_dumps(envelope))],
+        isError=not envelope.get("ok", False),
+    )
 
 
 def build_server(config: Config) -> Any:
@@ -44,26 +110,12 @@ def build_server(config: Config) -> Any:
     async def on_list_tools(
         ctx: Any, params: Any
     ) -> types.ListToolsResult:
-        return types.ListToolsResult(
-            tools=[
-                types.Tool(
-                    name=definition["name"],
-                    description=definition["description"],
-                    inputSchema=SCHEMAS[definition["name"]],
-                )
-                for definition in TOOL_DEFINITIONS
-            ]
-        )
+        return types.ListToolsResult(tools=list_tools_payload())
 
     async def on_call_tool(
         ctx: Any, params: types.CallToolRequestParams
     ) -> types.CallToolResult:
-        arguments = dict(params.arguments or {})
-        envelope = run_tool(params.name, arguments, config=config)
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=_json_dumps(envelope))],
-            isError=not envelope.get("ok", False),
-        )
+        return await handle_call_tool(params.name, params.arguments, config)
 
     return Server(
         SERVER_NAME,

@@ -148,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
         app(args=argv)
     except typer.Exit as exc:
         return int(exc.exit_code or 0)
+    except SystemExit as exc:  # click 在 standalone_mode 下用 SystemExit 退出
+        return int(exc.code or 0)
     except ConfigError as exc:  # pragma: no cover - defensive
         typer.echo(f"[appport-bridge] {exc}", err=True)
         return 2
