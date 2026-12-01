@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "anybridge-bridge"
+name = "appport-bridge"
 version = "0.0.1"
 description = "Bridge Windows desktop apps without APIs to AI agents via MCP."
 readme = "README.md"
@@ -12,7 +12,7 @@ license = { file = "LICENSE" }
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/RookieApe-tao/anybridge-bridge"
+Homepage = "https://github.com/RookieApe-tao/appport-bridge"
 
 [tool.setuptools.packages.find]
 where = ["src"]

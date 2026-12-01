@@ -1,7 +1,7 @@
-# anybridge-bridge
+# appport-bridge
 
-Bridge Windows desktop apps without APIs to AI agents via MCP.
+Give any Windows desktop app an MCP port — let AI agents drive software without APIs.
 
 Business model: open core with enterprise features.
 
-Related project: [anybridge-sdk](https://github.com/RookieApe-tao/anybridge-sdk) is the companion SDK — define once to generate both MCP tools and CLI subcommands.
+Related project: [appport-sdk](https://github.com/RookieApe-tao/appport-sdk) is the companion SDK — define a tool once in Python, get both an MCP server and a CLI.
