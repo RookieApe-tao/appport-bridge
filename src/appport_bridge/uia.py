@@ -1,0 +1,1066 @@
+"""UI Automation wrapper.
+
+The module is split in two layers:
+
+* a **pure** layer (:class:`ControlNode`, tree walking, locating, depth
+  limiting, serialisation) that is fully testable without a desktop, and
+* a **backend** layer (:class:`PywinautoBackend`, :class:`UiautomationBackend`)
+  that owns every COM call.
+
+pywinauto is preferred (spec requirement); ``uiautomation`` is used when
+pywinauto is unavailable.  All COM work for a process happens on a single
+dedicated worker thread — COM proxies are apartment-bound, so reusing one
+thread keeps the proxies valid — and each call runs under a timeout guard
+derived from ``[timeouts] com_timeout_ms`` so a wedged target application
+cannot hang the bridge forever.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Protocol, Sequence
+
+from .config import Config, LocateConfig, TimeoutsConfig
+from .humanize import Humanize, MouseMover
+
+__all__ = [
+    "ControlNode",
+    "Rect",
+    "UiaClient",
+    "UiaError",
+    "UiaTimeoutError",
+    "WindowNotFoundError",
+    "ControlNotFoundError",
+    "PywinautoBackend",
+    "UiautomationBackend",
+    "select_backend",
+]
+
+
+# --------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------
+
+
+class UiaError(Exception):
+    """Base error carrying a machine readable ``code``."""
+
+    def __init__(self, message: str, *, code: str = "UIA_ERROR") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class UiaTimeoutError(UiaError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="UIA_TIMEOUT")
+
+
+class WindowNotFoundError(UiaError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="WINDOW_NOT_FOUND")
+
+
+class ControlNotFoundError(UiaError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="CONTROL_NOT_FOUND")
+
+
+class BackendUnavailableError(UiaError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="BACKEND_UNAVAILABLE")
+
+
+# --------------------------------------------------------------------------
+# Pure data model
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Rect:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def width(self) -> int:
+        return max(0, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.bottom - self.top)
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (self.left + self.right) // 2, (self.top + self.bottom) // 2
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "left": self.left,
+            "top": self.top,
+            "right": self.right,
+            "bottom": self.bottom,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+EMPTY_RECT = Rect(0, 0, 0, 0)
+
+
+@dataclass
+class ControlNode:
+    """A backend-neutral UI Automation element.
+
+    ``handle`` keeps the backend object that the pure layer must never touch;
+    it is only dereferenced inside the guarded worker thread.
+    """
+
+    control_type: str = ""
+    name: str = ""
+    automation_id: str = ""
+    class_name: str = ""
+    rect: Rect = EMPTY_RECT
+    enabled: bool = True
+    handle: Any = None
+    children: list["ControlNode"] = field(default_factory=list)
+
+    def walk(self) -> Iterable["ControlNode"]:
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+    def to_dict(self, *, depth: int = 0, max_depth: int | None = None) -> dict:
+        payload: dict[str, Any] = {
+            "control_type": self.control_type,
+            "name": self.name,
+            "automation_id": self.automation_id,
+            "class_name": self.class_name,
+            "rect": self.rect.to_dict(),
+            "enabled": self.enabled,
+        }
+        if max_depth is not None and depth >= max_depth:
+            payload["truncated"] = bool(self.children)
+            return payload
+        payload["children"] = [
+            child.to_dict(depth=depth + 1, max_depth=max_depth)
+            for child in self.children
+        ]
+        return payload
+
+    def matches(
+        self,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+    ) -> bool:
+        if name is not None and self.name != name:
+            return False
+        if automation_id is not None and self.automation_id != automation_id:
+            return False
+        if control_type is not None and self.control_type.lower() != control_type.lower():
+            return False
+        if class_name is not None and self.class_name != class_name:
+            return False
+        return True
+
+
+# --------------------------------------------------------------------------
+# Backend protocol
+# --------------------------------------------------------------------------
+
+
+class UiaBackend(Protocol):
+    """Operations a concrete UI Automation backend must implement."""
+
+    name: str
+
+    def list_windows(self) -> list[ControlNode]: ...
+
+    def load_children(self, node: ControlNode, *, max_depth: int) -> None: ...
+
+    def click(self, node: ControlNode) -> None: ...
+
+    def click_at(self, x: int, y: int) -> None: ...
+
+    def set_value(self, node: ControlNode, text: str) -> bool:
+        """Return ``True`` when a ValuePattern write succeeded."""
+
+    def read_value(self, node: ControlNode) -> str | None: ...
+
+    def focus(self, node: ControlNode) -> None: ...
+
+    def type_text(self, node: ControlNode, text: str) -> None: ...
+
+    def window_text_snapshot(self, node: ControlNode) -> str: ...
+
+    def find_text_target(self, node: ControlNode) -> ControlNode | None:
+        """Return the window's primary text-bearing control, if any."""
+
+    def has_focus(self, node: ControlNode) -> bool:
+        """Return True when ``node`` currently owns the keyboard focus."""
+
+    def force_foreground(self, node: ControlNode) -> bool:
+        """Bring the window to the front; needed before simulated typing."""
+
+
+# --------------------------------------------------------------------------
+# Timeout guarded worker
+# --------------------------------------------------------------------------
+
+
+class _GuardedWorker:
+    """Run every backend call on one dedicated, COM-initialised thread."""
+
+    def __init__(self, timeout_s: float) -> None:
+        self.timeout_s = timeout_s
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._loop, name="appport-uia", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        try:
+            import comtypes
+
+            comtypes.CoInitializeEx(0)  # COINIT_MULTITHREADED
+        except Exception:  # pragma: no cover - best effort
+            pass
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            fn, box, done = job
+            try:
+                box["result"] = fn()
+            except BaseException as exc:  # noqa: BLE001 - forwarded to caller
+                box["error"] = exc
+            finally:
+                done.set()
+
+    def call(self, fn: Callable[[], Any]) -> Any:
+        box: dict[str, Any] = {}
+        done = threading.Event()
+        with self._lock:
+            self._ensure_thread()
+            self._queue.put((fn, box, done))
+        if not done.wait(self.timeout_s):
+            raise UiaTimeoutError(
+                f"UI Automation 调用超过 {self.timeout_s * 1000:.0f} ms 未返回"
+            )
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+
+# --------------------------------------------------------------------------
+# pywinauto backend
+# --------------------------------------------------------------------------
+
+
+def _pywinauto_rect(control: Any) -> Rect:
+    try:
+        r = control.rectangle()
+        return Rect(int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        return EMPTY_RECT
+
+
+class PywinautoBackend:
+    """Backend built on pywinauto's ``uia`` control wrappers."""
+
+    name = "pywinauto"
+
+    def __init__(self, timeouts: TimeoutsConfig) -> None:
+        self.timeouts = timeouts
+        self._desktop_factory: Callable[[], Any] | None = None
+        self._apply_timings()
+
+    def _apply_timings(self) -> None:
+        try:
+            from pywinauto.timings import Timings
+
+            Timings.window_find_timeout = self.timeouts.search_timeout_ms / 1000.0
+            Timings.exists_timeout = self.timeouts.search_timeout_ms / 1000.0
+            Timings.after_click_wait = 0.05
+        except Exception:  # pragma: no cover - only when pywinauto is absent
+            pass
+
+    def _desktop(self) -> Any:
+        if self._desktop_factory is not None:
+            return self._desktop_factory()
+        from pywinauto import Desktop
+
+        return Desktop(backend="uia")
+
+    @staticmethod
+    def _window_node(control: Any) -> ControlNode:
+        info = control.element_info
+        return ControlNode(
+            control_type=str(info.control_type or ""),
+            name=str(info.name or ""),
+            automation_id=str(info.automation_id or ""),
+            class_name=str(info.class_name or ""),
+            rect=_pywinauto_rect(control),
+            enabled=bool(control.is_enabled()),
+            handle=control,
+        )
+
+    def list_windows(self) -> list[ControlNode]:
+        nodes: list[ControlNode] = []
+        for control in self._desktop().windows():
+            try:
+                nodes.append(self._window_node(control))
+            except Exception:
+                continue
+        return nodes
+
+    def load_children(self, node: ControlNode, *, max_depth: int) -> None:
+        if not node.handle or max_depth <= 0:
+            return
+        try:
+            raw_children = node.handle.children()
+        except Exception:
+            node.children = []
+            return
+        children: list[ControlNode] = []
+        for handle in raw_children:
+            try:
+                child = self._window_node(handle)
+            except Exception:
+                continue
+            children.append(child)
+        node.children = children
+        for child in children:
+            self.load_children(child, max_depth=max_depth - 1)
+
+    def click(self, node: ControlNode) -> None:
+        node.handle.click_input()
+
+    def click_at(self, x: int, y: int) -> None:
+        import pywinauto.mouse as mouse
+
+        mouse.click(button="left", coords=(int(x), int(y)))
+
+    def set_value(self, node: ControlNode, text: str) -> bool:
+        try:
+            node.handle.iface_value.SetValue(text)
+            return True
+        except Exception:
+            return False
+
+    def read_value(self, node: ControlNode) -> str | None:
+        try:
+            return str(node.handle.iface_value.CurrentValue)
+        except Exception:
+            pass
+        try:
+            texts = [n for n in node.handle.texts() if n]
+            if texts:
+                return " ".join(texts)
+        except Exception:
+            pass
+        return None
+
+    def focus(self, node: ControlNode) -> None:
+        node.handle.set_focus()
+
+    def type_text(self, node: ControlNode, text: str) -> None:
+        import pywinauto.keyboard as keyboard
+
+        keyboard.send_keys(text, with_spaces=True, with_tabs=True, with_newlines=True)
+
+    def window_text_snapshot(self, node: ControlNode) -> str:
+        """Return the window's textual content (not its title)."""
+        target = _find_text_target(node)
+        if target is not None:
+            value = self.read_value(target)
+            if value is not None:
+                return value
+        texts: list[str] = []
+        for item in node.walk():
+            try:
+                for text in item.handle.texts():
+                    if text and text not in texts:
+                        texts.append(str(text))
+            except Exception:
+                continue
+        return "\n".join(texts)
+
+    def find_text_target(self, node: ControlNode) -> ControlNode | None:
+        return _find_text_target(node)
+
+    def has_focus(self, node: ControlNode) -> bool:
+        try:
+            return bool(node.handle.has_keyboard_focus())
+        except Exception:
+            return False
+
+    def force_foreground(self, node: ControlNode) -> bool:
+        return _force_foreground(node)
+
+
+# --------------------------------------------------------------------------
+# uiautomation fallback backend
+# --------------------------------------------------------------------------
+
+
+class UiautomationBackend:
+    """Fallback backend built on the ``uiautomation`` package."""
+
+    name = "uiautomation"
+
+    def __init__(self, timeouts: TimeoutsConfig) -> None:
+        self.timeouts = timeouts
+        self._auto: Any = None
+        self._configure()
+
+    def _module(self) -> Any:
+        if self._auto is None:
+            import uiautomation as auto
+
+            auto.SetGlobalSearchTimeout(self.timeouts.search_timeout_ms / 1000.0)
+            self._auto = auto
+        return self._auto
+
+    def _configure(self) -> None:
+        try:
+            self._module()
+        except Exception:  # pragma: no cover
+            pass
+
+    @staticmethod
+    def _node(control: Any) -> ControlNode:
+        try:
+            r = control.BoundingRectangle
+            rect = Rect(int(r.left), int(r.top), int(r.right), int(r.bottom))
+        except Exception:
+            rect = EMPTY_RECT
+        try:
+            enabled = bool(control.IsEnabled)
+        except Exception:
+            enabled = True
+        return ControlNode(
+            control_type=str(control.ControlTypeName or ""),
+            name=str(control.Name or ""),
+            automation_id=str(control.AutomationId or ""),
+            class_name=str(control.ClassName or ""),
+            rect=rect,
+            enabled=enabled,
+            handle=control,
+        )
+
+    def list_windows(self) -> list[ControlNode]:
+        auto = self._module()
+        root = auto.GetRootControl()
+        return [self._node(child) for child in root.GetChildren()]
+
+    def load_children(self, node: ControlNode, *, max_depth: int) -> None:
+        if node.handle is None or max_depth <= 0:
+            return
+        try:
+            raw = node.handle.GetChildren()
+        except Exception:
+            node.children = []
+            return
+        children = []
+        for handle in raw:
+            try:
+                children.append(self._node(handle))
+            except Exception:
+                continue
+        node.children = children
+        for child in children:
+            self.load_children(child, max_depth=max_depth - 1)
+
+    def click(self, node: ControlNode) -> None:
+        node.handle.Click(simulateMove=False, waitTime=0.05)
+
+    def click_at(self, x: int, y: int) -> None:
+        auto = self._module()
+        auto.Click(int(x), int(y), waitTime=0.05)
+
+    def set_value(self, node: ControlNode, text: str) -> bool:
+        auto = self._module()
+        try:
+            pattern = node.handle.GetPattern(auto.PatternId.ValuePattern)
+            if pattern is None:
+                return False
+            pattern.SetValue(text)
+            return True
+        except Exception:
+            return False
+
+    def read_value(self, node: ControlNode) -> str | None:
+        auto = self._module()
+        try:
+            pattern = node.handle.GetPattern(auto.PatternId.ValuePattern)
+            if pattern is not None:
+                return str(pattern.Value)
+        except Exception:
+            pass
+        try:
+            pattern = node.handle.GetPattern(auto.PatternId.TextPattern)
+            if pattern is not None:
+                return str(pattern.DocumentRange.GetText(-1))
+        except Exception:
+            pass
+        return None
+
+    def focus(self, node: ControlNode) -> None:
+        node.handle.SetFocus()
+
+    def type_text(self, node: ControlNode, text: str) -> None:
+        node.handle.SendKeys(text, interval=0.0, waitTime=0.05)
+
+    def window_text_snapshot(self, node: ControlNode) -> str:
+        """Return the window's textual content (not its title)."""
+        target = _find_text_target(node)
+        if target is not None:
+            value = self.read_value(target)
+            if value is not None:
+                return value
+        texts: list[str] = []
+        for item in node.walk():
+            text = str(getattr(item.handle, "Name", "") or "")
+            if text and text not in texts:
+                texts.append(text)
+        return "\n".join(texts)
+
+    def find_text_target(self, node: ControlNode) -> ControlNode | None:
+        return _find_text_target(node)
+
+    def has_focus(self, node: ControlNode) -> bool:
+        try:
+            return bool(node.handle.HasKeyboardFocus)
+        except Exception:
+            return False
+
+    def force_foreground(self, node: ControlNode) -> bool:
+        return _force_foreground(node)
+
+
+def select_backend(config: Config) -> UiaBackend:
+    """Pick the best available backend: pywinauto first, then uiautomation."""
+    try:
+        import pywinauto  # noqa: F401
+
+        return PywinautoBackend(config.timeouts)
+    except ImportError:
+        pass
+    try:
+        import uiautomation  # noqa: F401
+
+        return UiautomationBackend(config.timeouts)
+    except ImportError as exc:
+        raise BackendUnavailableError(
+            "缺少 UI Automation 后端，请执行 pip install pywinauto（或 uiautomation）"
+        ) from exc
+
+
+# --------------------------------------------------------------------------
+# High level client
+# --------------------------------------------------------------------------
+
+
+class UiaClient:
+    """Pure-layer façade: locate, click, type, read — all guarded."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        backend: UiaBackend | None = None,
+        humanize: Humanize | None = None,
+        mover: MouseMover | None = None,
+    ) -> None:
+        self.config = config
+        self.backend = backend if backend is not None else select_backend(config)
+        self.humanize = humanize or Humanize(config=config.humanize)
+        if mover is not None:
+            self.humanize.mover = mover
+        self._worker = _GuardedWorker(config.timeouts.com_timeout_ms / 1000.0)
+
+    # -- plumbing ---------------------------------------------------------
+
+    def _call(self, fn: Callable[[], Any]) -> Any:
+        return self._worker.call(fn)
+
+    def _find_window(self, window: str, *, pid: int | None = None) -> ControlNode:
+        windows = self._call(self.backend.list_windows)
+        if not windows:
+            raise WindowNotFoundError("未枚举到任何顶层窗口")
+        # exact title first, then case-insensitive substring, then pid
+        for node in windows:
+            if node.name == window:
+                return node
+        lowered = window.lower()
+        for node in windows:
+            if node.name and lowered in node.name.lower():
+                return node
+        if pid is not None:
+            for node in windows:
+                if _node_pid(self.backend, node) == pid:
+                    return node
+        raise WindowNotFoundError(f"未找到标题包含 {window!r} 的窗口")
+
+    def _walk_window(self, window: str, *, pid: int | None = None) -> ControlNode:
+        root = self._find_window(window, pid=pid)
+        depth = self.config.inspect.max_depth
+        self._call(lambda: self.backend.load_children(root, max_depth=depth))
+        return root
+
+    def _visible(self, node: ControlNode) -> Iterable[ControlNode]:
+        for item in node.walk():
+            if not item.enabled and not self.config.inspect.include_disabled:
+                continue
+            yield item
+
+    def locate(
+        self,
+        root: ControlNode,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+    ) -> tuple[ControlNode, str]:
+        """Locate a descendant by attribute priority order from config."""
+        order = _ordered_priority(
+            self.config.locate,
+            name=name,
+            automation_id=automation_id,
+        )
+        if not any([name, automation_id, control_type, class_name]):
+            raise ControlNotFoundError("必须提供 name 或 automation_id 之一用于定位")
+        candidates = list(self._visible(root))
+        for field_name in order:
+            if field_name == "automation_id":
+                matched = [
+                    n for n in candidates if n.matches(
+                        automation_id=automation_id,
+                        control_type=control_type,
+                        class_name=class_name,
+                    )
+                ]
+            elif field_name == "name":
+                matched = [
+                    n for n in candidates if n.matches(
+                        name=name,
+                        control_type=control_type,
+                        class_name=class_name,
+                    )
+                ]
+            else:  # pragma: no cover - priority values are validated
+                matched = []
+            if matched:
+                if index < 0 or index >= len(matched):
+                    raise ControlNotFoundError(
+                        f"匹配到 {len(matched)} 个控件，index={index} 越界"
+                    )
+                return matched[index], field_name
+
+        strict = [
+            n
+            for n in candidates
+            if n.matches(
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+            )
+        ]
+        if not strict:
+            raise ControlNotFoundError(
+                f"未找到控件 name={name!r} automation_id={automation_id!r}"
+            )
+        if index < 0 or index >= len(strict):
+            raise ControlNotFoundError(
+                f"匹配到 {len(strict)} 个控件，index={index} 越界"
+            )
+        return strict[index], "all"
+
+    # -- public API -------------------------------------------------------
+
+    def list_windows(self) -> list[dict]:
+        nodes = self._call(self.backend.list_windows)
+        result = []
+        for node in nodes:
+            rect = node.rect
+            result.append(
+                {
+                    "title": node.name,
+                    "pid": _node_pid(self.backend, node),
+                    "class_name": node.class_name,
+                    "control_type": node.control_type,
+                    "rect": rect.to_dict(),
+                    "enabled": node.enabled,
+                }
+            )
+        return result
+
+    def inspect_window(
+        self,
+        window: str,
+        *,
+        pid: int | None = None,
+        max_depth: int | None = None,
+        include_disabled: bool | None = None,
+    ) -> dict:
+        depth = self.config.inspect.max_depth if max_depth is None else max_depth
+        include = (
+            self.config.inspect.include_disabled
+            if include_disabled is None
+            else include_disabled
+        )
+        root = self._find_window(window, pid=pid)
+        self._call(lambda: self.backend.load_children(root, max_depth=depth))
+
+        def prune(node: ControlNode, remaining: int) -> ControlNode:
+            clone = ControlNode(
+                control_type=node.control_type,
+                name=node.name,
+                automation_id=node.automation_id,
+                class_name=node.class_name,
+                rect=node.rect,
+                enabled=node.enabled,
+            )
+            if remaining <= 0:
+                return clone
+            clone.children = [
+                prune(child, remaining - 1)
+                for child in node.children
+                if include or child.enabled
+            ]
+            return clone
+
+        tree = prune(root, depth)
+        return {
+            "window": tree.to_dict(max_depth=None),
+            "backend": getattr(self.backend, "name", "unknown"),
+            "max_depth": depth,
+            "include_disabled": include,
+        }
+
+    def _resolve_target(
+        self,
+        root: ControlNode,
+        *,
+        name: str | None,
+        automation_id: str | None,
+        control_type: str | None,
+        class_name: str | None,
+        index: int,
+        require: bool = True,
+    ) -> tuple[ControlNode, str]:
+        """Locate a control; with no locator fall back to the window's text surface."""
+        if any([name, automation_id, control_type, class_name]):
+            return self.locate(
+                root,
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+                index=index,
+            )
+        target = self._call(lambda: self.backend.find_text_target(root))
+        if target is None:
+            if require:
+                raise ControlNotFoundError(
+                    "窗口内未找到可输入的文本控件，请显式指定 name 或 automation_id"
+                )
+            return root, "window"
+        return target, "auto_text_control"
+
+    def click_control(
+        self,
+        window: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+        pid: int | None = None,
+        force_coordinates: bool = False,
+    ) -> dict:
+        root = self._walk_window(window, pid=pid)
+        node, located_by = self.locate(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+        )
+        rect = node.rect
+        result: dict[str, Any] = {
+            "window": root.name,
+            "control": {
+                "name": node.name,
+                "automation_id": node.automation_id,
+                "control_type": node.control_type,
+                "rect": rect.to_dict(),
+            },
+            "located_by": located_by,
+        }
+        if not force_coordinates:
+            try:
+                self._call(lambda: self.backend.click(node))
+                result["method"] = "uia"
+                self.humanize.sleep_post_click()
+                return result
+            except Exception as exc:  # noqa: BLE001 - downgrade to coordinates
+                result["uia_error"] = f"{type(exc).__name__}: {exc}"
+
+        cx, cy = rect.center
+        if rect.width == 0 and rect.height == 0:
+            raise UiaError(
+                "控件矩形为空，无法降级为坐标点击", code="EMPTY_RECT"
+            )
+        humanize_info = self.humanize.click(
+            cx, cy, mover=self.humanize.mover
+        )
+        result["method"] = "coordinates"
+        result["humanize"] = humanize_info
+        return result
+
+    def set_text(
+        self,
+        window: str,
+        text: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+        pid: int | None = None,
+        mode: str = "auto",
+    ) -> dict:
+        root = self._walk_window(window, pid=pid)
+        node, located_by = self._resolve_target(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+        )
+        result: dict[str, Any] = {
+            "window": root.name,
+            "control": {
+                "name": node.name,
+                "automation_id": node.automation_id,
+                "control_type": node.control_type,
+            },
+            "located_by": located_by,
+        }
+        if mode in ("auto", "value"):
+            if self._call(lambda: self.backend.set_value(node, text)):
+                result["method"] = "value_pattern"
+                return result
+            if mode == "value":
+                raise UiaError(
+                    "控件不支持 ValuePattern", code="VALUE_PATTERN_UNAVAILABLE"
+                )
+
+        self._call(lambda: self.backend.force_foreground(root))
+        settle = self.config.humanize.focus_settle_ms
+        if settle > 0:
+            time.sleep(settle / 1000.0)
+        self._call(lambda: self.backend.focus(root))
+        self._call(lambda: self.backend.focus(node))
+
+        def type_one(chunk: str) -> None:
+            self._call(lambda: self.backend.type_text(node, chunk))
+
+        humanize_info = self.humanize.type_text(text, type_fn=type_one)
+        result["method"] = "type"
+        result["humanize"] = humanize_info
+        typed = self._call(lambda: self.backend.read_value(node))
+        if isinstance(typed, str):
+            # 模拟键入依赖前台焦点，实测可能丢字符；能回读就如实核对。
+            result["verified"] = text in typed
+            if not result["verified"]:
+                result["read_back"] = typed
+                result["warning"] = (
+                    "模拟键入后回读内容与目标文本不一致（前台焦点可能被抢占），"
+                    "建议改用 mode=value"
+                )
+        if self._call(lambda: self.backend.has_focus(node)):
+            result["focused"] = True
+        else:
+            # 焦点可能被目标程序夺走，逐字符键入会丢字（实测记事本首字符会丢）。
+            result["focused"] = False
+            result["warning"] = (
+                "目标控件未获得键盘焦点，键入可能丢字符；"
+                "建议改用 mode=value 或先 focus 窗口"
+            )
+        return result
+
+    def read_value(
+        self,
+        window: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+        pid: int | None = None,
+        snapshot: bool = False,
+    ) -> dict:
+        root = self._walk_window(window, pid=pid)
+        if snapshot:
+            return {
+                "window": root.name,
+                "source": "window_snapshot",
+                "value": self._call(lambda: self.backend.window_text_snapshot(root)),
+            }
+        node, located_by = self._resolve_target(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+            require=False,
+        )
+        value = self._call(lambda: self.backend.read_value(node))
+        if value is None:
+            return {
+                "window": root.name,
+                "source": "window_snapshot",
+                "located_by": located_by,
+                "value": self._call(
+                    lambda: self.backend.window_text_snapshot(root)
+                ),
+            }
+        return {
+            "window": root.name,
+            "source": "control",
+            "located_by": located_by,
+            "control": {
+                "name": node.name,
+                "automation_id": node.automation_id,
+                "control_type": node.control_type,
+            },
+            "value": value,
+        }
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+_TEXT_CONTROL_TYPES = ("document", "edit", "textbox", "text")
+
+
+def _force_foreground(node: ControlNode) -> bool:
+    """Robustly bring ``node``'s top-level window to the foreground.
+
+    ``SetForegroundWindow`` refuses to act unless the caller owns the current
+    foreground window, so we temporarily attach our input queue to the current
+    foreground thread.  Without this, simulated typing silently loses characters.
+    """
+    handle = node.handle
+    hwnd = None
+    for candidate in ("handle", "hwnd"):
+        value = getattr(handle, candidate, None)
+        if isinstance(value, int) and value:
+            hwnd = value
+            break
+    if hwnd is None:
+        try:
+            hwnd = int(node.handle.wrapper_object().handle)  # pragma: no cover
+        except Exception:
+            return False
+    try:
+        import win32api
+        import win32con
+        import win32gui
+        import win32process
+    except ImportError:  # pragma: no cover - pywin32 missing
+        return False
+    try:
+        foreground = win32gui.GetForegroundWindow()
+        if foreground == hwnd:
+            return True
+        current = win32api.GetCurrentThreadId()
+        target = win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
+        if target and target != current:
+            win32process.AttachThreadInput(target, current, True)
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.BringWindowToTop(hwnd)
+            win32gui.SetForegroundWindow(hwnd)
+        finally:
+            if target and target != current:
+                win32process.AttachThreadInput(target, current, False)
+        return win32gui.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
+def _find_text_target(node: ControlNode) -> ControlNode | None:
+    """Pick the most plausible text surface inside a window.
+
+    Preference: Document > Edit/TextBox > any node exposing a value pattern.
+    Editable-looking controls that are disabled are skipped.
+    """
+    for wanted in ("document", "edit", "textbox", "text"):
+        for item in node.walk():
+            if item is node or not item.enabled:
+                continue
+            if item.control_type.lower() == wanted:
+                return item
+    return None
+
+
+def _node_pid(backend: UiaBackend, node: ControlNode) -> int | None:
+    handle = node.handle
+    if handle is None:
+        return None
+    for attr in ("process_id",):
+        getter = getattr(handle, attr, None)
+        if getter is None:
+            continue
+        try:
+            value = getter() if callable(getter) else getter
+            return int(value)
+        except Exception:
+            continue
+    try:
+        return int(handle.ProcessId)
+    except Exception:
+        return None
+
+
+def _ordered_priority(
+    locate: LocateConfig,
+    *,
+    name: str | None,
+    automation_id: str | None,
+) -> Sequence[str]:
+    order = []
+    for field_name in locate.priority:
+        if field_name == "automation_id" and automation_id:
+            order.append("automation_id")
+        elif field_name == "name" and name:
+            order.append("name")
+    return tuple(order)
