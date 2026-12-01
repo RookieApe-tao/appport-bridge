@@ -1,0 +1,773 @@
+[
+  {
+    "target": "calc",
+    "result": "通过",
+    "steps": [
+      {
+        "step": "list_windows",
+        "ok": true,
+        "window": {
+          "title": "计算器",
+          "pid": 22672,
+          "class_name": "ApplicationFrameWindow",
+          "control_type": "Window",
+          "rect": {
+            "left": 474,
+            "top": 254,
+            "right": 892,
+            "bottom": 929,
+            "width": 418,
+            "height": 675
+          },
+          "enabled": true
+        }
+      },
+      {
+        "step": "inspect_window(max_depth=6)",
+        "ok": true,
+        "button_count": 33,
+        "buttons": [
+          {
+            "name": "最小化 计算器",
+            "automation_id": "Minimize"
+          },
+          {
+            "name": "使 计算器 最大化",
+            "automation_id": "Maximize"
+          },
+          {
+            "name": "关闭 计算器",
+            "automation_id": "Close"
+          },
+          {
+            "name": "打开导航",
+            "automation_id": "TogglePaneButton"
+          },
+          {
+            "name": "打开历史记录浮出控件",
+            "automation_id": "HistoryButton"
+          },
+          {
+            "name": "记忆加法",
+            "automation_id": "MemPlus"
+          },
+          {
+            "name": "记忆减法",
+            "automation_id": "MemMinus"
+          },
+          {
+            "name": "记忆存储",
+            "automation_id": "memButton"
+          },
+          {
+            "name": "百分比",
+            "automation_id": "percentButton"
+          },
+          {
+            "name": "清除条目",
+            "automation_id": "clearEntryButton"
+          },
+          {
+            "name": "清除",
+            "automation_id": "clearButton"
+          },
+          {
+            "name": "Backspace",
+            "automation_id": "backSpaceButton"
+          },
+          {
+            "name": "倒数",
+            "automation_id": "invertButton"
+          },
+          {
+            "name": "平方",
+            "automation_id": "xpower2Button"
+          }
+        ]
+      },
+      {
+        "step": "read_value(automation_id=CalculatorResults) 就绪探测",
+        "ok": true,
+        "value": "显示为 3"
+      },
+      {
+        "step": "click_control(1 + 2 =)",
+        "clicks": [
+          {
+            "automation_id": "num1Button",
+            "ok": true,
+            "method": "uia",
+            "error": null
+          },
+          {
+            "automation_id": "plusButton",
+            "ok": true,
+            "method": "uia",
+            "error": null
+          },
+          {
+            "automation_id": "num2Button",
+            "ok": true,
+            "method": "uia",
+            "error": null
+          },
+          {
+            "automation_id": "equalButton",
+            "ok": true,
+            "method": "uia",
+            "error": null
+          }
+        ],
+        "attempts": 1
+      },
+      {
+        "step": "read_value(automation_id=CalculatorResults)",
+        "ok": true,
+        "source": "control",
+        "value": "显示为 3"
+      }
+    ]
+  },
+  {
+    "target": "everything",
+    "result": "通过",
+    "reason": null,
+    "steps": [
+      {
+        "step": "list_windows",
+        "ok": true,
+        "window": {
+          "title": "Everything",
+          "pid": 40076,
+          "class_name": "EVERYTHING",
+          "control_type": "Window",
+          "rect": {
+            "left": 612,
+            "top": 45,
+            "right": 1791,
+            "bottom": 873,
+            "width": 1179,
+            "height": 828
+          },
+          "enabled": true
+        }
+      },
+      {
+        "step": "inspect_window(max_depth=6)",
+        "ok": true,
+        "summary": {
+          "node_count": 25,
+          "control_types": [
+            "Button",
+            "Edit",
+            "Header",
+            "HeaderItem",
+            "List",
+            "MenuBar",
+            "MenuItem",
+            "Pane",
+            "StatusBar",
+            "Text",
+            "TitleBar",
+            "Window"
+          ],
+          "search_box": [
+            {
+              "control_type": "Edit",
+              "automation_id": "10007",
+              "class_name": "Edit"
+            }
+          ],
+          "list_view": [
+            {
+              "control_type": "List",
+              "automation_id": "10020",
+              "class_name": "SysListView32"
+            }
+          ]
+        }
+      },
+      {
+        "step": "set_text(automation_id=10007, text=appport_bridge)",
+        "ok": true,
+        "method": "value_pattern",
+        "control": {
+          "name": "",
+          "automation_id": "10007",
+          "control_type": "Edit"
+        },
+        "error": null
+      },
+      {
+        "step": "list_windows 标题变化校验",
+        "ok": true,
+        "title": "appport_bridge - Everything"
+      },
+      {
+        "step": "read_value(automation_id=10020 结果列表)",
+        "ok": true,
+        "source": "control",
+        "value": "标头控件\n名称\n路径\n大小\n修改时间\nappport_bridge\nD:\\Project\\appport-bridge\\src\n2026/12/2 0:47"
+      },
+      {
+        "step": "read_value(automation_id=10010 状态栏)",
+        "ok": true,
+        "value": "1 个对象"
+      }
+    ]
+  },
+  {
+    "target": "explorer",
+    "result": "通过",
+    "steps": [
+      {
+        "step": "list_windows",
+        "ok": true,
+        "window": {
+          "title": "appport-explorer-38528-1796144053229043300 - 文件资源管理器",
+          "pid": 37980,
+          "class_name": "CabinetWClass",
+          "control_type": "Window",
+          "rect": {
+            "left": 62,
+            "top": 80,
+            "right": 1842,
+            "bottom": 1018,
+            "width": 1780,
+            "height": 938
+          },
+          "enabled": true
+        }
+      },
+      {
+        "step": "inspect_window(max_depth=5)",
+        "ok": true,
+        "summary": {
+          "node_count": 65,
+          "control_types": [
+            "AppBar",
+            "Button",
+            "Edit",
+            "Group",
+            "Header",
+            "Image",
+            "List",
+            "ListItem",
+            "MenuBar",
+            "MenuItem",
+            "Pane",
+            "RadioButton",
+            "ScrollBar",
+            "SplitButton",
+            "StatusBar",
+            "Tab",
+            "TabItem",
+            "Text",
+            "TitleBar",
+            "Tree",
+            "TreeItem",
+            "Window"
+          ],
+          "named_controls": [
+            {
+              "control_type": "Window",
+              "name": "appport-explorer-38528-17961440532290433",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Pane",
+              "name": "appport-explorer-38528-17961440532290433",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Pane",
+              "name": "详细信息窗格",
+              "automation_id": ""
+            },
+            {
+              "control_type": "StatusBar",
+              "name": "状态栏",
+              "automation_id": "StatusBarModuleInner"
+            },
+            {
+              "control_type": "Group",
+              "name": "属性字段",
+              "automation_id": "System.StatusBarViewItemCount"
+            },
+            {
+              "control_type": "Text",
+              "name": "1 个项目",
+              "automation_id": "PropertyValue"
+            },
+            {
+              "control_type": "Group",
+              "name": "查看模式",
+              "automation_id": "ViewButtonsGroup"
+            },
+            {
+              "control_type": "RadioButton",
+              "name": "详细信息",
+              "automation_id": "ViewMode_Details"
+            },
+            {
+              "control_type": "RadioButton",
+              "name": "大图标",
+              "automation_id": "ViewMode_LargeIcons"
+            },
+            {
+              "control_type": "Pane",
+              "name": "控制项宿主",
+              "automation_id": "ProperTreeHost"
+            },
+            {
+              "control_type": "Tree",
+              "name": "导航窗格",
+              "automation_id": "100"
+            },
+            {
+              "control_type": "ScrollBar",
+              "name": "垂直滚动条",
+              "automation_id": "NonClientVerticalScrollBar"
+            },
+            {
+              "control_type": "TreeItem",
+              "name": "桌面",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Pane",
+              "name": "Shell 文件夹视图",
+              "automation_id": "listview"
+            },
+            {
+              "control_type": "List",
+              "name": "项目视图",
+              "automation_id": ""
+            }
+          ],
+          "has_address_bar": true,
+          "has_file_list": true
+        }
+      },
+      {
+        "step": "click_control(name=a.txt)",
+        "ok": true,
+        "method": "uia",
+        "located_by": "name",
+        "error": null
+      },
+      {
+        "step": "read_value(name=地址栏)",
+        "ok": true,
+        "source": "control",
+        "value": ""
+      },
+      {
+        "step": "set_text(name=地址栏) + 回读",
+        "ok": true,
+        "method": "value_pattern",
+        "value": "C:\\Users\\Public\\appport-explorer-38528-1796144053229043300",
+        "verified": true,
+        "error": null
+      }
+    ]
+  },
+  {
+    "target": "mspaint",
+    "result": "部分通过",
+    "reason": "画布为自绘控件，无 ValuePattern，点击后无法确认像素是否真的落笔；窗口快照只能取到缩放比例等零散文本",
+    "steps": [
+      {
+        "step": "list_windows",
+        "ok": true,
+        "window": {
+          "title": "无标题 - 画图",
+          "pid": 16700,
+          "class_name": "MSPaintApp",
+          "control_type": "Window",
+          "rect": {
+            "left": 191,
+            "top": 107,
+            "right": 1727,
+            "bottom": 971,
+            "width": 1536,
+            "height": 864
+          },
+          "enabled": true
+        }
+      },
+      {
+        "step": "inspect_window(max_depth=6)",
+        "ok": true,
+        "summary": {
+          "node_count": 45,
+          "control_types": [
+            "Button",
+            "ComboBox",
+            "Custom",
+            "Edit",
+            "Group",
+            "MenuBar",
+            "MenuItem",
+            "Pane",
+            "ScrollBar",
+            "Slider",
+            "Text",
+            "TitleBar",
+            "Window"
+          ],
+          "named_controls": [
+            {
+              "control_type": "Window",
+              "name": "无标题 - 画图",
+              "automation_id": ""
+            },
+            {
+              "control_type": "MenuItem",
+              "name": "文件",
+              "automation_id": ""
+            },
+            {
+              "control_type": "MenuItem",
+              "name": "编辑",
+              "automation_id": ""
+            },
+            {
+              "control_type": "MenuItem",
+              "name": "查看",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "保存",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "共享",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "最近更新",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "打开设置",
+              "automation_id": "SettingsButton"
+            },
+            {
+              "control_type": "Group",
+              "name": "选择",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Group",
+              "name": "图像",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Group",
+              "name": "工具",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Group",
+              "name": "画笔",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Group",
+              "name": "形状",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Group",
+              "name": "颜色",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Group",
+              "name": "Copilot",
+              "automation_id": ""
+            }
+          ]
+        }
+      },
+      {
+        "step": "click_control(name=铅笔)",
+        "ok": true,
+        "method": "uia",
+        "control": {
+          "name": "铅笔",
+          "automation_id": "PencilTool",
+          "control_type": "Button",
+          "rect": {
+            "left": 494,
+            "top": 207,
+            "right": 534,
+            "bottom": 247,
+            "width": 40,
+            "height": 40
+          }
+        },
+        "error": null
+      },
+      {
+        "step": "inspect_window 找画布节点",
+        "ok": true,
+        "canvas": {
+          "control_type": "Group",
+          "name": "在画布上使用 铅笔 工具",
+          "class_name": "NamedContainerAutomationPeer",
+          "rect": {
+            "left": 382,
+            "top": 365,
+            "right": 1534,
+            "bottom": 915,
+            "width": 1152,
+            "height": 550
+          }
+        }
+      },
+      {
+        "step": "click_control(画布 Group)",
+        "ok": true,
+        "method": "uia",
+        "clicked_at": null,
+        "error": null
+      },
+      {
+        "step": "list_windows 检查修改标记",
+        "title": "无标题 - 画图",
+        "modified_marker": false
+      },
+      {
+        "step": "read_value(snapshot=True)",
+        "ok": true,
+        "source": "window_snapshot",
+        "value": "100%"
+      }
+    ]
+  },
+  {
+    "target": "notepad",
+    "result": "通过",
+    "steps": [
+      {
+        "step": "list_windows",
+        "ok": true,
+        "window": {
+          "title": "appport-demo.txt - Notepad",
+          "pid": 22536,
+          "class_name": "Notepad",
+          "control_type": "Window",
+          "rect": {
+            "left": 240,
+            "top": 240,
+            "right": 1680,
+            "bottom": 980,
+            "width": 1440,
+            "height": 740
+          },
+          "enabled": true
+        }
+      },
+      {
+        "step": "inspect_window(max_depth=3)",
+        "ok": true,
+        "summary": {
+          "node_count": 31,
+          "control_types": [
+            "Button",
+            "Document",
+            "MenuBar",
+            "MenuItem",
+            "Pane",
+            "Tab",
+            "TitleBar",
+            "Window"
+          ],
+          "named_controls": [
+            {
+              "control_type": "Window",
+              "name": "appport-demo.txt - Notepad",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Document",
+              "name": "文本编辑器",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Window",
+              "name": "弹出窗口",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Window",
+              "name": "记事本",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "标题",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "列表",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "加粗(Ctrl+B)",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "斜体(Ctrl+I)",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "删除线(Ctrl+Shift+X)",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "链接(Ctrl+K)",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "表",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "清除格式设置(Ctrl+空格)",
+              "automation_id": ""
+            },
+            {
+              "control_type": "Button",
+              "name": "最近更新",
+              "automation_id": "FREButton"
+            },
+            {
+              "control_type": "Button",
+              "name": "设置",
+              "automation_id": "SettingsButton"
+            },
+            {
+              "control_type": "Pane",
+              "name": "本地 AI 模型必须完成下载才可在注销后使用此功能。",
+              "automation_id": "PsDownloadLightTeachingTip"
+            }
+          ]
+        }
+      },
+      {
+        "step": "set_text(mode=value)",
+        "ok": true,
+        "method": "value_pattern",
+        "control": {
+          "name": "文本编辑器",
+          "automation_id": "",
+          "control_type": "Document"
+        },
+        "error": null
+      },
+      {
+        "step": "set_text(mode=type)",
+        "ok": true,
+        "method": "type",
+        "focused": true,
+        "verified": true,
+        "error": null
+      },
+      {
+        "step": "read_value",
+        "ok": true,
+        "source": "control",
+        "value": " TYPED记事本真机测试 pass"
+      },
+      {
+        "step": "click_control(name=关闭)",
+        "ok": true,
+        "method": "uia"
+      }
+    ]
+  },
+  {
+    "target": "wt",
+    "result": "通过",
+    "reason": null,
+    "steps": [
+      {
+        "step": "list_windows",
+        "ok": true,
+        "window": {
+          "title": "powershell",
+          "pid": 23968,
+          "class_name": "CASCADIA_HOSTING_WINDOW_CLASS",
+          "control_type": "Window",
+          "rect": {
+            "left": 23,
+            "top": 32,
+            "right": 1522,
+            "bottom": 802,
+            "width": 1499,
+            "height": 770
+          },
+          "enabled": true
+        }
+      },
+      {
+        "step": "inspect_window(max_depth=8)",
+        "ok": true,
+        "summary": {
+          "node_count": 43,
+          "control_types": [
+            "Button",
+            "Custom",
+            "Image",
+            "List",
+            "MenuBar",
+            "MenuItem",
+            "Pane",
+            "ScrollBar",
+            "SplitButton",
+            "Tab",
+            "TabItem",
+            "Text",
+            "TitleBar",
+            "Window"
+          ],
+          "terminal_surface": [
+            {
+              "control_type": "Text",
+              "name": "powershell",
+              "class_name": "TermControl"
+            }
+          ]
+        }
+      },
+      {
+        "step": "set_text(mode=type, echo APPPORT_38528)",
+        "ok": true,
+        "method": "type",
+        "focused": true,
+        "error": null
+      },
+      {
+        "step": "read_value(name=powershell)",
+        "ok": true,
+        "source": "control",
+        "value_tail": "                                    \r\nPS C:\\Users\\Administrator>                                                                                              \r\n",
+        "verified": true
+      }
+    ]
+  }
+]
