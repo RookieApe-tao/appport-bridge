@@ -101,6 +101,11 @@ class LocateConfig:
     """Order in which control attributes are matched when locating a control."""
 
     priority: tuple[str, ...] = ("automation_id", "name")
+    #: Depth used when walking a window to find a control.  It is intentionally
+    #: deeper than ``inspect.max_depth``: inspection is meant to stay readable,
+    #: while locating must still reach buttons nested in deep containers (e.g.
+    #: the Win11 calculator keeps its keypad below four levels of grouping).
+    search_depth: int = 8
 
 
 @dataclass(frozen=True)
@@ -243,6 +248,11 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
 
     locate_raw = _mapping(data.get("locate"), "locate", warnings)
     priority = _parse_priority(locate_raw.get("priority"), warnings)
+    search_depth, ok_search_depth = _as_int(
+        locate_raw.get("search_depth", 8), 8, lo=1, hi=20
+    )
+    if not ok_search_depth:
+        warnings.append("locate.search_depth 非法，使用默认值 8")
 
     config = Config(
         timeouts=TimeoutsConfig(
@@ -262,7 +272,7 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
         inspect=InspectConfig(
             max_depth=max_depth, include_disabled=include_disabled
         ),
-        locate=LocateConfig(priority=priority),
+        locate=LocateConfig(priority=priority, search_depth=search_depth),
     )
     return config, warnings
 

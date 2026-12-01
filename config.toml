@@ -26,6 +26,9 @@ post_click_delay_ms_max = 150
 # 模拟键入时每两个字符之间的随机间隔区间（毫秒）。
 typing_delay_ms_min = 30
 typing_delay_ms_max = 120
+# 把目标窗口切到前台后、开始键入前的稳定等待（毫秒）。
+# 后台窗口会吞掉模拟按键的开头若干字符，所以必须先真正置前。
+focus_settle_ms = 80
 
 [inspect]
 # inspect_window 默认展开的控件树深度（1-12）。
@@ -37,3 +40,7 @@ include_disabled = false
 # 定位控件时尝试属性的顺序，可填 automation_id / name。
 # 排在前面的先匹配，匹配不到再看下一个。
 priority = ["automation_id", "name"]
+# 定位控件时遍历控件树的深度（1-20），与 inspect.max_depth 独立。
+# 检查用的树保持浅一点更好读，但定位必须能钻到底（Win11 计算器的小键盘
+# 藏在四层容器之下，4 层深度是够不着的）。
+search_depth = 8
