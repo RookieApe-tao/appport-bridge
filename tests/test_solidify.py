@@ -1,0 +1,355 @@
+"""Adapter（声明式固化层）测试：解析、校验、投影与步骤执行，全部离线。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from appport_bridge.solidify import (
+    ACTIONS,
+    AdapterError,
+    AdapterRunner,
+    AdapterTarget,
+    adapter_tool_definitions,
+    load_adapter,
+    load_adapters,
+    parse_adapter,
+    validate_adapter,
+)
+from appport_bridge.uia import UiaClient
+
+MINIMAL = {
+    "adapter": {
+        "name": "notepad",
+        "version": "1.0",
+        "target": {"window_title_contains": "Notepad", "window_class": "Notepad"},
+    },
+    "tools": [
+        {
+            "name": "write_note",
+            "description": "把文字写进正文",
+            "params": [
+                {
+                    "name": "text",
+                    "type": "str",
+                    "description": "正文",
+                    "required": True,
+                    "default": None,
+                }
+            ],
+            "returns": {"type": "json", "description": "回读结果"},
+            "steps": [
+                {"action": "set_text", "locate": {"control_type": "Document"}, "text": "{{text}}"},
+                {"action": "read_value", "locate": {"control_type": "Document"}, "as": "readback"},
+            ],
+        }
+    ],
+}
+
+
+def _adapter(**overrides):
+    data = json.loads(json.dumps(MINIMAL))
+    for key, value in overrides.items():
+        data["adapter"][key] = value
+    return data
+
+
+# -- 解析与校验 ------------------------------------------------------------
+
+
+def test_parse_minimal_adapter():
+    adapter = parse_adapter(MINIMAL, source="inline")
+    assert adapter.name == "notepad"
+    assert adapter.target == AdapterTarget("Notepad", "Notepad", None)
+    assert adapter.tool_names() == ["write_note"]
+    assert adapter.source == "inline"
+
+
+def test_adapter_name_must_be_snake_case():
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(_adapter(name="Notepad-2"))
+    assert "snake_case" in str(excinfo.value)
+
+
+def test_target_cannot_be_empty():
+    data = json.loads(json.dumps(MINIMAL))
+    data["adapter"]["target"] = {}
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert excinfo.value.code == "ADAPTER_INVALID"
+
+
+def test_tools_must_be_non_empty():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"] = []
+    with pytest.raises(AdapterError):
+        parse_adapter(data)
+
+
+@pytest.mark.parametrize(
+    "mutation, needle",
+    [
+        (lambda t: t.update(action="fly"), "action 不支持"),
+        (lambda t: t.update(locate={"nope": 1}), "locate 含未知字段"),
+        (lambda t: t.pop("text"), "set_text 需要 text 字段"),
+    ],
+)
+def test_invalid_step_is_rejected(mutation, needle):
+    data = json.loads(json.dumps(MINIMAL))
+    mutation(data["tools"][0]["steps"][0])
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert needle in str(excinfo.value)
+
+
+def test_type_text_step_requires_text():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][1] = {"action": "type_text"}
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert "type_text 需要 text 字段" in str(excinfo.value)
+
+
+def test_placeholder_must_reference_declared_param():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][0]["text"] = "{{missing}}"
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert "未定义的占位符" in str(excinfo.value)
+
+
+def test_placeholder_may_reference_previous_binding():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"].append(
+        {"action": "read_value", "locate": {"name": "{{readback.control.name}}"}}
+    )
+    adapter = parse_adapter(data)
+    assert adapter.tool_names() == ["write_note"]
+
+
+def test_param_default_must_match_type():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["params"][0]["default"] = 3
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert "default" in str(excinfo.value)
+
+
+def test_unknown_adapter_extension(tmp_path: Path):
+    path = tmp_path / "adapter.ini"
+    path.write_text("x=1", encoding="utf-8")
+    with pytest.raises(AdapterError) as excinfo:
+        load_adapter(path)
+    assert excinfo.value.code == "ADAPTER_UNSUPPORTED_FORMAT"
+
+
+def test_load_adapters_rejects_duplicate_names(tmp_path: Path):
+    first = tmp_path / "a.json"
+    second = tmp_path / "b.json"
+    payload = json.dumps(MINIMAL)
+    first.write_text(payload, encoding="utf-8")
+    second.write_text(payload, encoding="utf-8")
+    with pytest.raises(AdapterError) as excinfo:
+        load_adapters([first, second])
+    assert "重复" in str(excinfo.value)
+
+
+def test_shipped_adapters_are_valid():
+    root = Path(__file__).resolve().parent.parent / "adapters"
+    adapters = load_adapters(
+        [root / "notepad.yaml", root / "calculator.yaml"]
+    )
+    report = validate_adapter(adapters)
+    assert report["ok"] is True
+    names = {item["adapter"] for item in report["data"]["adapters"]}
+    assert names == {"notepad", "calculator"}
+
+
+# -- 投影 ------------------------------------------------------------------
+
+
+def test_tool_definitions_are_tooldefinition_v01():
+    definition = adapter_tool_definitions(parse_adapter(MINIMAL))[0]
+    assert set(definition) <= {
+        "name",
+        "description",
+        "params",
+        "returns",
+        "examples",
+    }
+    assert definition["params"][0]["name"] == "text"
+    assert "steps" not in definition
+
+
+# -- 执行 ------------------------------------------------------------------
+
+
+def test_run_executes_steps_and_returns_envelope(client: UiaClient):
+    adapter = parse_adapter(MINIMAL)
+    runner = AdapterRunner(client, adapter, sleep=lambda _s: None)
+
+    envelope = runner.run("write_note", {"text": "hello"})
+
+    assert envelope["ok"] is True
+    data = envelope["data"]
+    assert data["adapter"] == "notepad"
+    assert data["tool"] == "write_note"
+    assert [step["action"] for step in data["steps"]] == ["set_text", "read_value"]
+    assert all(step["ok"] for step in data["steps"])
+    assert data["result"]["value"] == "hello"
+    assert data["window"]["class_name"] == "Notepad"
+
+
+def test_run_rejects_missing_required_param(client: UiaClient):
+    runner = AdapterRunner(client, parse_adapter(MINIMAL))
+    envelope = runner.run("write_note", {})
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_run_unknown_tool(client: UiaClient):
+    runner = AdapterRunner(client, parse_adapter(MINIMAL))
+    envelope = runner.run("nope", {})
+    assert envelope["error"]["code"] == "UNKNOWN_TOOL"
+
+
+def test_window_not_found_is_reported(client: UiaClient):
+    adapter = parse_adapter(_adapter(name="ghost"))
+    data = json.loads(json.dumps(MINIMAL))
+    data["adapter"]["target"] = {"window_title_contains": "不存在的窗口"}
+    runner = AdapterRunner(client, parse_adapter(data))
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "WINDOW_NOT_FOUND"
+
+
+def test_expect_mismatch_fails_the_run(client: UiaClient):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][1]["expect"] = {"value": "别的内容"}
+    runner = AdapterRunner(
+        client, parse_adapter(data), sleep=lambda _s: None
+    )
+    envelope = runner.run("write_note", {"text": "hello"})
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "ADAPTER_EXPECT"
+    assert "第 2 步校验失败" in envelope["error"]["message"]
+
+
+def test_expect_value_uses_containment(client: UiaClient):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][1]["expect"] = {"value": "{{text}}"}
+    runner = AdapterRunner(client, parse_adapter(data), sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"text": "hi"})
+    assert envelope["ok"] is True
+
+
+def test_window_override_narrows_to_pid(client: UiaClient):
+    adapter = parse_adapter(MINIMAL)
+    runner = AdapterRunner(
+        client, adapter, sleep=lambda _s: None, window_override={"pid": 4321}
+    )
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "WINDOW_NOT_FOUND"
+
+
+def test_wait_step_is_recorded(client: UiaClient):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"].insert(0, {"action": "wait", "ms": 5})
+    slept: list[float] = []
+    runner = AdapterRunner(client, parse_adapter(data), sleep=slept.append)
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is True
+    assert slept == [0.005]
+    assert envelope["data"]["steps"][0]["action"] == "wait"
+
+
+def test_click_and_press_key_steps_reach_the_client(client: UiaClient, fake_backend):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"] = [
+        {"action": "click", "locate": {"name": "保存"}},
+        {"action": "press_key", "keys": "ctrl+a"},
+    ]
+    runner = AdapterRunner(client, parse_adapter(data), sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is True
+    assert [node.name for node in fake_backend.clicked] == ["保存"]
+    assert fake_backend.keys_sent == ["^a"]
+
+
+def test_type_text_step_types_literal_characters(client: UiaClient, fake_backend):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"] = [{"action": "type_text", "text": "12+34="}]
+    runner = AdapterRunner(client, parse_adapter(data), sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is True
+    assert fake_backend.typed == ["12+34="]
+
+
+def test_actions_include_type_text():
+    assert "type_text" in ACTIONS
+
+
+# -- 顶层简写 / 窗口去歧义 ------------------------------------------------
+
+
+def test_shorthand_top_level_adapter():
+    data = {
+        "name": "demo",
+        "version": "1.0",
+        "target": {"window_class": "Notepad"},
+        "tools": [
+            {"name": "read_note", "description": "读取", "steps": [{"action": "read_value"}]}
+        ],
+    }
+    adapter = parse_adapter(data)
+    assert adapter.name == "demo"
+    assert adapter.tool_names() == ["read_note"]
+
+
+def test_set_text_without_locate_is_allowed():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][0].pop("locate")
+    adapter = parse_adapter(data)
+    assert adapter.tool_names() == ["write_note"]
+
+
+def test_click_without_locate_is_rejected():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][0] = {"action": "click"}
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert "click 需要 locate" in str(excinfo.value)
+
+
+def test_prefer_exact_title_picks_the_matching_tab():
+    from appport_bridge.solidify import AdapterRunner
+
+    candidates = [
+        {"title": "*其他文档.txt - Notepad", "pid": 1},
+        {"title": "*目标.txt - Notepad", "pid": 1},
+        {"title": "目标.txt - Notepad", "pid": 1},
+    ]
+    target = AdapterTarget("目标.txt", None, None)
+    picked = AdapterRunner._prefer_exact_title(candidates, target)
+    assert picked is not None
+    assert picked["title"] == "目标.txt - Notepad"
+
+
+def test_prefer_exact_title_ignores_star_and_suffix():
+    from appport_bridge.solidify import AdapterRunner
+
+    candidates = [{"title": "a.txt - Notepad", "pid": 1}, {"title": "*demo 文稿 - Notepad", "pid": 1}]
+    picked = AdapterRunner._prefer_exact_title(
+        candidates, AdapterTarget("demo 文稿", None, None)
+    )
+    assert picked == {"title": "*demo 文稿 - Notepad", "pid": 1}
+
+
+def test_prefer_exact_title_returns_none_when_ambiguous():
+    from appport_bridge.solidify import AdapterRunner
+
+    candidates = [{"title": "a.txt - Notepad", "pid": 1}, {"title": "b.txt - Notepad", "pid": 1}]
+    assert AdapterRunner._prefer_exact_title(candidates, AdapterTarget("Notepad", None, None)) is None

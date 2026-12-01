@@ -80,14 +80,134 @@ def test_call_tool_unknown_tool(monkeypatch):
 def test_main_parses_config_flag(monkeypatch):
     recorded = {}
 
-    def fake_serve(config):
+    def fake_serve(config, surface=None):
         recorded["config"] = config
+        recorded["surface"] = surface
 
     monkeypatch.setattr(mcp_server, "serve_stdio", fake_serve)
     assert mcp_server.main([]) == 0
     assert recorded["config"] is not None
+    assert recorded["surface"].names == [d["name"] for d in TOOL_DEFINITIONS]
 
 
 def test_resolve_arguments_requires_dict():
     with pytest.raises(mcp_server.McpArgumentError):
         mcp_server._as_mapping(["not", "a", "dict"])
+
+
+# -- 声明式 adapter 出口 ----------------------------------------------------
+
+
+def _notepad_adapter():
+    from appport_bridge.solidify import parse_adapter
+
+    return parse_adapter(
+        {
+            "adapter": {
+                "name": "notepad",
+                "version": "1.0",
+                "target": {"window_title_contains": "Notepad", "window_class": "Notepad"},
+            },
+            "tools": [
+                {
+                    "name": "write_note",
+                    "description": "把文字写进正文",
+                    "params": [
+                        {
+                            "name": "text",
+                            "type": "str",
+                            "description": "正文",
+                            "required": True,
+                            "default": None,
+                        }
+                    ],
+                    "returns": {"type": "json", "description": "回读结果"},
+                    "steps": [
+                        {
+                            "action": "set_text",
+                            "locate": {"control_type": "Document"},
+                            "text": "{{text}}",
+                        },
+                        {
+                            "action": "read_value",
+                            "locate": {"control_type": "Document"},
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+
+
+def test_adapter_surface_hides_primitives_by_default():
+    surface = mcp_server.build_surface(Config(), adapters=[_notepad_adapter()])
+    assert surface.names == ["write_note"]
+    assert "原语" not in surface.describe()
+
+
+def test_adapter_surface_can_keep_primitives():
+    surface = mcp_server.build_surface(
+        Config(), adapters=[_notepad_adapter()], include_primitives=True
+    )
+    assert set(surface.names) == {d["name"] for d in TOOL_DEFINITIONS} | {"write_note"}
+    assert "原语工具" in surface.describe()
+
+
+def test_adapter_surface_rejects_duplicate_tool_names():
+    from appport_bridge.solidify import AdapterError
+
+    with pytest.raises(AdapterError) as excinfo:
+        mcp_server.build_surface(
+            Config(), adapters=[_notepad_adapter()], include_primitives=True
+        ) if False else mcp_server.build_surface(
+            Config(),
+            adapters=[_notepad_adapter(), _notepad_adapter()],
+        )
+    assert "工具名冲突" in str(excinfo.value)
+
+
+def test_adapter_tool_is_dispatched_through_the_runner(monkeypatch):
+    from appport_bridge import solidify
+
+    captured = {}
+
+    class FakeRunner:
+        def __init__(self, client, adapter, **kwargs):
+            captured["adapter"] = adapter.name
+
+        def run(self, name, args):
+            captured["name"] = name
+            captured["args"] = args
+            return {"ok": True, "data": {"ran": name}}
+
+    monkeypatch.setattr(solidify, "AdapterRunner", FakeRunner)
+    monkeypatch.setattr(mcp_server, "AdapterRunner", FakeRunner)
+    surface = mcp_server.build_surface(Config(), adapters=[_notepad_adapter()])
+    payload = surface.call("write_note", {"text": "hi"}, Config())
+    assert payload == {"ok": True, "data": {"ran": "write_note"}}
+    assert captured == {"adapter": "notepad", "name": "write_note", "args": {"text": "hi"}}
+
+
+def test_adapter_surface_reports_unknown_tool():
+    surface = mcp_server.build_surface(Config(), adapters=[_notepad_adapter()])
+    payload = surface.call("nope", {}, Config())
+    assert payload["error"]["code"] == "UNKNOWN_TOOL"
+
+
+def test_main_parses_adapter_flags(monkeypatch, tmp_path):
+    from appport_bridge.solidify import parse_adapter
+
+    adapter = _notepad_adapter()
+    recorded = {}
+    monkeypatch.setattr(
+        mcp_server,
+        "load_adapters",
+        lambda paths: [adapter],
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "serve_stdio",
+        lambda config, surface=None: recorded.setdefault("surface", surface),
+    )
+    assert mcp_server.main(["--adapter", str(tmp_path / "a.yaml")]) == 0
+    assert recorded["surface"].names == ["write_note"]

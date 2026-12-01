@@ -78,6 +78,7 @@ class FakeBackend:
         self.config = config
         self.clicked: list[ControlNode] = []
         self.typed: list[str] = []
+        self.keys_sent: list[str] = []
         self.focused: list[ControlNode] = []
         self.values: dict[str, str] = {"fake-doc": ""}
         self.clicks_at: list[tuple[int, int]] = []
@@ -119,6 +120,9 @@ class FakeBackend:
         self.typed.append(text)
         key = str(node.handle)
         self.values[key] = self.values.get(key, "") + text
+
+    def send_keys(self, node: ControlNode, keys: str) -> None:
+        self.keys_sent.append(keys)
 
     def window_text_snapshot(self, node: ControlNode) -> str:
         return self.values.get(str(node.handle), "")
