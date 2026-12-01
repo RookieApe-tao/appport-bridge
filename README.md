@@ -7,20 +7,27 @@
 ## 架构
 
 ```
-                      ┌──────────────────┐
-  Windows 桌面软件 ◄── │  UIA 封装 (uia)  │  pywinauto 优先 / uiautomation 备选
-                      └────────┬─────────┘
-                               │ ToolDefinition v0.1（定义与实现分离）
-                      ┌────────▼─────────┐
-                      │   tools (5 个)   │  统一返回 {"ok": true, "data": ...}
-                      └───┬──────────┬───┘
-                 ┌────────▼──┐   ┌───▼──────────┐
-                 │ MCP server│   │   CLI (typer)│
-                 │  (stdio)  │   │              │
-                 └───────────┘   └──────────────┘
+  Windows 桌面软件
+        ▲
+        │ UIA（pywinauto 优先 / uiautomation 备选）
+  ┌─────┴──────────────────────┐
+  │  uia.py  —— 原语引擎        │  list_windows / inspect_window / click / set_text / read_value / press_key
+  └─────┬──────────────────────┘
+        │ 只被 solidify 调用
+  ┌─────▼──────────────────────┐
+  │  solidify.py —— 声明式固化层 │  adapters/notepad.yaml  ──►  write_note(text) / read_note() / clear_note()
+  │                            │  adapters/calculator.yaml ──► calculate(a,b,operator) / read_display() / ...
+  └─────┬──────────────────────┘
+        │ 统一是 ToolDefinition v0.1
+  ┌─────▼───────────┬──────────┐
+  │  MCP server     │   CLI    │   两个出口共用同一份定义、schema 生成与返回包装
+  │  (stdio)        │ (typer)  │
+  └─────────────────┴──────────┘
 ```
 
-一句话：**UIA → ToolDefinition → MCP / CLI 双出口**。工具的声明、参数校验、返回包装只有一份，两个出口共享。
+一句话：**UIA → ToolDefinition → MCP / CLI 双出口**。工具的声明、参数校验、返回包装只有一份。
+
+模型看到的常是**语义工具**（`write_note`），不是 `click_control(name="保存")` 这种原语 —— 操作路径由 adapter 文件固化，模型不必猜控件名。原语仍然保留，用于调试和写新 adapter。
 
 ## 安装
 
@@ -33,7 +40,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-只装运行时依赖（`mcp`、`pywinauto`、`typer`）：
+只装运行时依赖（`mcp`、`pywinauto`、`typer`、`pyyaml`）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
@@ -43,14 +50,30 @@ python -m venv .venv
 
 ## 快速开始
 
-### MCP 出口
+### 1. 声明一个 adapter（可选）
+
+已有 `adapters/notepad.yaml`、`adapters/calculator.yaml` 可直接用，先校验：
+
+```powershell
+appport-bridge validate --adapter adapters\notepad.yaml --adapter adapters\calculator.yaml
+```
+
+```json
+{"ok": true, "data": {"adapters": [{"adapter": "notepad", "version": "1.0",
+  "tools": [{"name": "write_note", "params": ["text"], "required": ["text"],
+             "steps": 3, "actions": ["set_text", "read_value", "read_value"]}, ...]}]}}
+```
+
+写法见 [docs/adapter-guide.md](docs/adapter-guide.md)。
+
+### 2. MCP 出口
 
 唯一入口是 stdio：
 
 ```powershell
-python -m appport_bridge.mcp_server
+python -m appport_bridge.mcp_server --adapter adapters\notepad.yaml
 # 或安装后：
-appport-bridge-mcp
+appport-bridge-mcp --adapter adapters\notepad.yaml
 ```
 
 注册到 MCP 客户端（以 Claude Desktop 风格为例）：
@@ -60,19 +83,28 @@ appport-bridge-mcp
   "mcpServers": {
     "appport-bridge": {
       "command": "D:\\Project\\appport-bridge\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "appport_bridge.mcp_server"],
+      "args": ["-m", "appport_bridge.mcp_server",
+               "--adapter", "D:\\Project\\appport-bridge\\adapters\\notepad.yaml"],
       "env": { "PYTHONPATH": "D:\\Project\\appport-bridge\\src" }
     }
   }
 }
 ```
 
-五个工具：`list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value`。
+- **有 `--adapter`**：只暴露语义工具（记事本 = `write_note` / `read_note` / `clear_note`）。
+- **加 `--primitives`**：语义工具 + 5 个原语工具一起暴露，方便调试。
+- **不给 `--adapter`**：只暴露 5 个原语 `list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value`。
+
 `inputSchema` 完全由 ToolDefinition 生成，未声明的参数会被拒绝（`INVALID_ARGUMENT`）。
 
-### CLI 出口
+### 3. CLI 出口
 
 ```powershell
+# 语义工具（推荐）
+appport-bridge run write-note --adapter adapters\notepad.yaml --arg "text=你好"
+appport-bridge run calculate --adapter adapters\calculator.yaml --arg a=12 --arg b=34 --arg operator=+
+
+# 原语（调试用）
 appport-bridge list-windows
 appport-bridge inspect-window --window 记事本 --max-depth 3
 appport-bridge set-text --window 记事本 --text "你好" --mode value
@@ -82,15 +114,21 @@ appport-bridge click-control --window 记事本 --name 保存
 
 参数名 / 类型 / 是否必填都从同一份 ToolDefinition 映射而来；输出恒为单个 JSON 对象，`ok=false` 时进程退出码为 1。
 
-### 真机演示
+窗口不唯一时用 `--pid` / `--window-title` 收窄（会覆盖 adapter 的 `target`）：
+
+```powershell
+appport-bridge run write-note --adapter adapters\notepad.yaml --pid 12345 --arg "text=hi"
+```
+
+### 4. 真机演示
 
 ```powershell
 .\.venv\Scripts\python.exe examples\demo_notepad.py
 ```
 
-启动记事本（临时文件）→ 枚举窗口 → 输出控件树 → 写入文本 → 回读校验 → 关闭。每一步打印一段 JSON。
+启动记事本（临时文件）→ 枚举窗口 → 打印控件树摘要 → `write_note` 写入 → `read_note` 回读校验 → `clear_note` 清空 → 关闭进程。每一步打印一段 JSON。
 
-### 多软件兼容性
+### 5. 多软件兼容性
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\compat_suite.py all
@@ -123,7 +161,7 @@ appport-bridge click-control --window 记事本 --name 保存
 完整的多软件实测与分析见 [docs/compatibility.md](docs/compatibility.md)。
 
 - **仅 Windows**。依赖 UI Automation，macOS / Linux 不支持。
-- **自绘窗口不可读**。DirectX / canvas / 自绘画布（画图、部分游戏）没有 ValuePattern，能点到但**无法验证操作结果**。终端这类还有 `TextPattern` 能读文本，纯像素区域完全读不到。
+- **自绘窗口不可读**。DirectX / canvas / 自绘画布（画图、部分游戏）没有 ValuePattern，能点到但**无法验证操作结果**。
 - **无法验证像素**。没有截图比对能力，不能判断「画得对不对」。
 - **模态对话框会挡住一切**。窗口 `enabled=False` 通常意味着有对话框在前面，需要先关掉它。
 - **单个进程的 UIA 卡死会拖垮全局枚举**。第三方软件（实测 Everything 建索引时）会让 `list_windows` 从 0.8s 拖到 11s+，超时后会直接丢失窗口列表。
@@ -131,13 +169,21 @@ appport-bridge click-control --window 记事本 --name 保存
 - **读值是文本快照，不是结构化语义**。容器控件（List / StatusBar）返回的是子项文本拼接。
 - **定位依赖 UIA 语义**。原生控件经常 `Name` 为空、只有数字 `automation_id`；XAML 应用的 `name` 会被本地化和状态污染，优先用 `automation_id`。
 
+### adapter 层的限制
+
+- **一个 adapter 只服务一款软件的一个窗口**。多标签页软件（浏览器、记事本）靠 `window_title_contains` 区分，命中多个会返回 `WINDOW_AMBIGUOUS`。
+- **adapter 是"写死的流程"**。界面改版（改控件名、加一步确认框）就要改 YAML；这正是它可校验、可复现的代价。
+- **不支持循环、条件、超时重试**。MVP 只有顺序 steps；需要"最多等 5 秒直到出现"这类逻辑时，等后续版本。
+- **`press_key` 走按键语法**（`ctrl+s`、`enter`），`type_text` 才是字面量输入。要给计算器输入 `12+34=` 必须用 `type_text`，因为 `+` 在按键语法里是 Shift 修饰符（已做转义，但仍建议区分）。
+- **expect 是断言不是修复**。第 N 步校验失败会整体 `ok=false` 并报「第 N 步校验失败」，不会自动重试。
+
 ## 开发
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests/ -q
 ```
 
-测试全部基于内存假后端（`tests/conftest.py::FakeBackend`），不需要真实窗口，可在 CI 里跑。
+测试全部基于内存假后端（`tests/conftest.py::FakeBackend`），不需要真实窗口，可在 CI 里跑。adapter 的解析 / 校验 / 步骤执行也全部离线覆盖（`tests/test_solidify.py`）。
 
 ## License
 
