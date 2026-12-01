@@ -49,6 +49,27 @@ def start_notepad(path: Path) -> subprocess.Popen:
     return process
 
 
+def close_target(window_pid: int | None, launcher: subprocess.Popen) -> list[int]:
+    """Terminate the process that actually owns the window.
+
+    Win11 记事本启动时可能把打开请求转交给已存在（或被系统托管）的进程，
+    ``Popen.pid`` 不一定是窗口所属进程。优先用 ``list_windows`` 报出的 pid，
+    找不到时退回启动器 pid。
+    """
+    pids = [pid for pid in (window_pid, launcher.pid) if pid]
+    unique: list[int] = []
+    for pid in pids:
+        if pid not in unique:
+            unique.append(pid)
+    for pid in unique:
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True,
+            check=False,
+        )
+    return unique
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AppPort Bridge 记事本真机演示")
     parser.add_argument("--config", default=None, help="config.toml 路径")
@@ -67,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
 
     process = start_notepad(document)
     window_title = document.name
+    window_pid: int | None = None
     failures = 0
     try:
         # 记事本冷启动需要一点时间，轮询等到窗口出现
@@ -84,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             ]
             if matches:
                 found = matches[0]
+                window_pid = found.get("pid")
                 break
         if found is None:
             emit(
@@ -143,12 +166,9 @@ def main(argv: list[str] | None = None) -> int:
                 process.terminate()
             except Exception:  # pragma: no cover - already gone
                 pass
-            # 记事本可能弹出“是否保存”对话框，直接结束进程最稳
-            subprocess.run(
-                ["taskkill", "/F", "/PID", str(process.pid)],
-                capture_output=True,
-                check=False,
-            )
+            # 记事本可能弹出“是否保存”对话框，直接结束进程最稳。
+            # 优先按 list_windows 报出的窗口 pid 结束，避免留下窗口。
+            closed = close_target(window_pid, process)
             time.sleep(0.5)
             document.unlink(missing_ok=True)
             try:
@@ -158,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             print("--- 6. cleanup ---")
             print(
                 json.dumps(
-                    {"ok": True, "data": {"closed_pid": process.pid}},
+                    {"ok": True, "data": {"closed_pid": process.pid, "closed": closed}},
                     ensure_ascii=False,
                 )
             )
