@@ -9,6 +9,12 @@
     appport-bridge set-text --window 记事本 --text "hello" --mode value
     appport-bridge read-value --window 记事本
 
+声明式 adapter（语义工具）用两个独立子命令驱动::
+
+    appport-bridge validate --adapter adapters\\notepad.yaml
+    appport-bridge run write-note --adapter adapters\\notepad.yaml --text "你好"
+    appport-bridge run calculate --adapter adapters\\calculator.yaml --arg a=12 --arg b=34
+
 ``--config`` 是全局选项，用于指定另外一份 config.toml（默认项目根目录）。
 子命令的退出码：``0`` 表示成功（``ok: true``），``1`` 表示工具级失败。
 """
@@ -16,12 +22,19 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import typer
 
 from .config import Config, ConfigError, load_config
+from .solidify import (
+    AdapterError,
+    AdapterRunner,
+    load_adapters,
+    validate_adapter,
+)
 from .tools import TOOL_DEFINITIONS, run_tool
+from .uia import UiaClient
 
 __all__ = ["app", "build_typer_app", "main"]
 
@@ -126,6 +139,140 @@ def _root(
     """AppPort Bridge CLI。所有子命令输出统一 JSON 包装：成功 ok=true，失败 ok=false。"""
     _STATE["path"] = config
     _STATE["config"] = None
+
+
+@app.command("validate")
+def _validate(
+    adapter: List[str] = typer.Option(
+        ...,
+        "--adapter",
+        "-a",
+        help="adapter 文件路径（.yaml/.yml/.json），可重复",
+    ),
+) -> None:
+    """校验 adapter 文件结构并打印每个语义工具的参数与步骤摘要。"""
+    try:
+        adapters = load_adapters(adapter)
+    except AdapterError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+    _emit(validate_adapter(adapters))
+
+
+@app.command("run")
+def _run(
+    tool: str = typer.Argument(..., help="要执行的语义工具名，例如 write-note"),
+    adapter: List[str] = typer.Option(
+        ...,
+        "--adapter",
+        "-a",
+        help="adapter 文件路径，可重复（工具名跨文件唯一）",
+    ),
+    arg: List[str] = typer.Option(
+        [],
+        "--arg",
+        "-p",
+        help="工具参数，形式 name=value，整数/布尔会自动转换，可重复",
+    ),
+    pid: Optional[int] = typer.Option(
+        None, "--pid", help="目标进程 pid，窗口不唯一时用它锁定（覆盖 adapter.target）"
+    ),
+    window_title: Optional[str] = typer.Option(
+        None,
+        "--window-title",
+        help="目标窗口标题子串，窗口不唯一时用它缩小范围（覆盖 adapter.target）",
+    ),
+) -> None:
+    """执行 adapter 里的一个语义工具，例如 run write-note -a notepad.yaml -p text=hi。"""
+    try:
+        config = _load_config()
+    except ConfigError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+
+    try:
+        adapters = load_adapters(adapter)
+    except AdapterError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+
+    tool_name = tool.replace("-", "_")
+    matches = [item for item in adapters if tool_name in item.tool_names()]
+    if not matches:
+        available = ", ".join(
+            f"{item.name}/{name}" for item in adapters for name in item.tool_names()
+        )
+        _emit(
+            {
+                "ok": False,
+                "error": {
+                    "code": "UNKNOWN_TOOL",
+                    "message": f"adapter 里没有工具 {tool_name!r}；可用: {available}",
+                },
+            }
+        )
+        return
+    if len(matches) > 1:
+        names = ", ".join(item.name for item in matches)
+        _emit(
+            {
+                "ok": False,
+                "error": {
+                    "code": "ADAPTER_AMBIGUOUS",
+                    "message": f"工具 {tool_name!r} 同时出现在 {names}，请只传一个 --adapter",
+                },
+            }
+        )
+        return
+
+    try:
+        arguments = _parse_args(arg)
+    except ValueError as exc:
+        _emit({"ok": False, "error": {"code": "INVALID_ARGUMENT", "message": str(exc)}})
+        return
+
+    runner = AdapterRunner(
+        UiaClient(config),
+        matches[0],
+        window_override={
+            "pid": pid,
+            "window_title_contains": window_title,
+        },
+    )
+    _emit(runner.run(tool_name, arguments))
+
+
+def _parse_args(pairs: List[str]) -> dict[str, Any]:
+    """Turn ``["a=12", "operator=+"]`` into typed arguments."""
+    parsed: dict[str, Any] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            raise ValueError(f"--arg 需要 name=value 形式，收到 {pair!r}")
+        name, _, raw = pair.partition("=")
+        name = name.strip()
+        if not name:
+            raise ValueError(f"--arg 缺少参数名: {pair!r}")
+        if name in parsed:
+            raise ValueError(f"--arg 重复: {name}")
+        parsed[name] = _coerce(raw)
+    return parsed
+
+
+def _coerce(raw: str) -> Any:
+    text = raw.strip()
+    lowered = text.lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    if lowered == "null":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        return raw
 
 
 def build_typer_app() -> typer.Typer:
