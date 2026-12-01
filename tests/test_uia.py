@@ -1,0 +1,215 @@
+"""Tests for the pure UIA layer, driven by the in-memory fake backend."""
+
+from __future__ import annotations
+
+import pytest
+
+from appport_bridge.uia import (
+    ControlNode,
+    ControlNotFoundError,
+    Rect,
+    UiaClient,
+    UiaError,
+    WindowNotFoundError,
+)
+
+WINDOW = "假记事本"
+
+
+def test_list_windows_serialises_fields(client: UiaClient, fake_backend):
+    windows = client.list_windows()
+    assert [w["title"] for w in windows] == ["假记事本 - Notepad", "别的窗口"]
+    first = windows[0]
+    assert first["class_name"] == "Notepad"
+    assert first["rect"]["width"] == 800
+    assert first["enabled"] is True
+    assert "pid" in first
+
+
+def test_list_windows_deduplicates_host_and_content_windows(client: UiaClient, fake_backend):
+    """UWP/WinUI 应用会为同一窗口报出宿主与内容两个节点，列表里只应出现一次。"""
+    original = fake_backend.list_windows
+
+    def duplicated() -> list[ControlNode]:
+        nodes = original()
+        # 同一窗口（同 pid、同标题、同类名、同矩形）再报一次。
+        return nodes + [nodes[0]]
+
+    fake_backend.list_windows = duplicated  # type: ignore[method-assign]
+    windows = client.list_windows()
+    assert [w["title"] for w in windows] == ["假记事本 - Notepad", "别的窗口"]
+
+
+def test_list_windows_keeps_same_pid_windows_with_different_titles(client: UiaClient, fake_backend):
+    """同一进程的多个窗口（如资源管理器多标签页）矩形可能相同，但标题不同，不能去重掉。"""
+
+    def tabs() -> list[ControlNode]:
+        return [
+            ControlNode(
+                control_type="Window",
+                name="第一个标签 - 文件资源管理器",
+                class_name="CabinetWClass",
+                rect=Rect(0, 0, 800, 600),
+                handle="tab-a",
+            ),
+            ControlNode(
+                control_type="Window",
+                name="第二个标签 - 文件资源管理器",
+                class_name="CabinetWClass",
+                rect=Rect(0, 0, 800, 600),
+                handle="tab-b",
+            ),
+        ]
+
+    fake_backend.list_windows = tabs  # type: ignore[method-assign]
+    windows = client.list_windows()
+    assert len(windows) == 2
+
+
+def test_inspect_window_respects_depth_and_disabled_filter(client: UiaClient):
+    shallow = client.inspect_window(WINDOW, max_depth=1)
+    root = shallow["window"]
+    assert root["name"] == "假记事本 - Notepad"
+    names = [child["name"] for child in root["children"]]
+    assert "文本编辑器" in names
+    # 深度 1 时不再展开子节点
+    assert all(
+        "children" not in child or child["children"] == []
+        for child in root["children"]
+    )
+
+    deep = client.inspect_window(WINDOW, max_depth=2, include_disabled=True)
+    doc = next(c for c in deep["window"]["children"] if c["name"] == "文本编辑器")
+    assert [c["name"] for c in doc["children"]] == ["深层文本"]
+    assert any(c["name"] == "禁用按钮" for c in deep["window"]["children"])
+
+
+def test_inspect_window_hides_disabled_by_default(client: UiaClient):
+    tree = client.inspect_window(WINDOW, max_depth=2)
+    assert all(c["name"] != "禁用按钮" for c in tree["window"]["children"])
+
+
+def test_inspect_window_unknown_title_raises(client: UiaClient):
+    with pytest.raises(WindowNotFoundError) as excinfo:
+        client.inspect_window("根本不存在的窗口")
+    assert excinfo.value.code == "WINDOW_NOT_FOUND"
+
+
+def test_inspect_window_by_pid_needs_matching_pid(client: UiaClient):
+    with pytest.raises(WindowNotFoundError):
+        client.inspect_window("", pid=999999)
+
+
+def test_click_control_uses_uia(client: UiaClient, fake_backend):
+    result = client.click_control(WINDOW, name="保存")
+    assert result["method"] == "uia"
+    assert result["control"]["name"] == "保存"
+    assert [n.name for n in fake_backend.clicked] == ["保存"]
+
+
+def test_click_control_falls_back_to_coordinates(client: UiaClient, fake_backend, mover):
+    fake_backend.click_error = RuntimeError("UIA 点击被拒绝")
+    result = client.click_control(WINDOW, name="保存")
+    assert result["method"] == "coordinates"
+    assert "uia_error" in result
+    # 坐标为控件矩形中心（拟人化层关闭时不做抖动）
+    assert mover.clicks() == [(830, 125)]
+    assert result["humanize"]["humanized"] is False
+
+
+def test_click_control_coordinates_flag_skips_uia(client: UiaClient, fake_backend):
+    result = client.click_control(WINDOW, name="保存", force_coordinates=True)
+    assert result["method"] == "coordinates"
+    assert fake_backend.clicked == []
+
+
+def test_click_control_missing_control_raises(client: UiaClient):
+    with pytest.raises(ControlNotFoundError):
+        client.click_control(WINDOW, name="不存在的按钮")
+
+
+def test_locate_requires_a_locator(client: UiaClient):
+    with pytest.raises(ControlNotFoundError):
+        client.locate(client._walk_window(WINDOW), name=None, automation_id=None)
+
+
+def test_locate_prefers_automation_id(client: UiaClient):
+    node, located_by = client.locate(
+        client._walk_window(WINDOW), name="保存", automation_id="SaveButton"
+    )
+    assert node.name == "保存"
+    assert located_by == "automation_id"
+
+
+def test_locate_index_out_of_range(client: UiaClient):
+    with pytest.raises(ControlNotFoundError) as excinfo:
+        client.locate(client._walk_window(WINDOW), name="保存", index=5)
+    assert "越界" in str(excinfo.value)
+
+
+def test_set_text_value_pattern(client: UiaClient, fake_backend):
+    result = client.set_text(WINDOW, "hello", mode="value")
+    assert result["method"] == "value_pattern"
+    assert fake_backend.values["fake-doc"] == "hello"
+
+
+def test_set_text_type_fallback(client: UiaClient, fake_backend):
+    fake_backend.value_capable = False
+    result = client.set_text(WINDOW, "abc")
+    assert result["method"] == "type"
+    assert "".join(fake_backend.typed) == "abc"
+    assert result["humanize"]["humanized"] is False
+    assert result["verified"] is True
+
+
+def test_set_text_value_mode_requires_value_pattern(client: UiaClient, fake_backend):
+    fake_backend.value_capable = False
+    with pytest.raises(UiaError) as excinfo:
+        client.set_text(WINDOW, "abc", mode="value")
+    assert excinfo.value.code == "VALUE_PATTERN_UNAVAILABLE"
+
+
+def test_read_value_reads_control(client: UiaClient, fake_backend):
+    fake_backend.values["fake-doc"] = "已写入"
+    result = client.read_value(WINDOW)
+    assert result["source"] == "control"
+    assert result["value"] == "已写入"
+
+
+def test_read_value_snapshot(client: UiaClient):
+    result = client.read_value(WINDOW, snapshot=True)
+    assert result["source"] == "window_snapshot"
+
+
+def test_read_value_falls_back_to_snapshot(client: UiaClient, fake_backend):
+    fake_backend.values.pop("fake-doc", None)
+    result = client.read_value(WINDOW, name="文本编辑器")
+    assert result["source"] == "window_snapshot"
+
+
+def test_window_not_found_lists_hint(client: UiaClient):
+    with pytest.raises(WindowNotFoundError) as excinfo:
+        client._find_window("不存在")
+    assert "当前可用窗口" in str(excinfo.value)
+
+
+def test_control_node_walk_and_matches():
+    tree = ControlNode(
+        control_type="Window",
+        name="root",
+        children=[
+            ControlNode(control_type="Button", name="b1", automation_id="a1"),
+            ControlNode(control_type="Edit", name="e1"),
+        ],
+    )
+    assert [n.name for n in tree.walk()] == ["root", "b1", "e1"]
+    assert tree.children[0].matches(control_type="button")
+    assert not tree.children[0].matches(name="e1")
+
+
+def test_rect_geometry():
+    rect = Rect(10, 20, 40, 60)
+    assert rect.width == 30
+    assert rect.height == 40
+    assert rect.center == (25, 40)
+    assert rect.to_dict()["bottom"] == 60
