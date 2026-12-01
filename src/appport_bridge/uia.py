@@ -197,6 +197,9 @@ class UiaBackend(Protocol):
 
     def type_text(self, node: ControlNode, text: str) -> None: ...
 
+    def send_keys(self, node: ControlNode, keys: str) -> None:
+        """Send a key chord (``ctrl+s``, ``enter``, ``tab``) to ``node``."""
+
     def window_text_snapshot(self, node: ControlNode) -> str: ...
 
     def find_text_target(self, node: ControlNode) -> ControlNode | None:
@@ -401,7 +404,18 @@ class PywinautoBackend:
     def type_text(self, node: ControlNode, text: str) -> None:
         import pywinauto.keyboard as keyboard
 
-        keyboard.send_keys(text, with_spaces=True, with_tabs=True, with_newlines=True)
+        keyboard.send_keys(
+            escape_literal_text(text),
+            with_spaces=True,
+            with_tabs=True,
+            with_newlines=True,
+        )
+
+    def send_keys(self, node: ControlNode, keys: str) -> None:
+        """Send an already-normalised key chord (see :func:`normalize_keys`)."""
+        import pywinauto.keyboard as keyboard
+
+        keyboard.send_keys(keys)
 
     def window_text_snapshot(self, node: ControlNode) -> str:
         """Return the window's textual content (not its title)."""
@@ -557,7 +571,29 @@ class UiautomationBackend:
         node.handle.SetFocus()
 
     def type_text(self, node: ControlNode, text: str) -> None:
-        node.handle.SendKeys(text, interval=0.0, waitTime=0.05)
+        node.handle.SendKeys(escape_literal_text(text), interval=0.0, waitTime=0.05)
+
+    def send_keys(self, node: ControlNode, keys: str) -> None:
+        """Send an already-normalised key chord (see :func:`normalize_keys`)."""
+        import uiautomation as auto
+
+        text = keys
+        # pywinauto writes modifiers as ^ % +; uiautomation wants {Ctrl}{Alt}{Shift}.
+        modifiers = ""
+        while text[:1] in ("^", "%", "+"):
+            modifiers += {
+                "^": "{Ctrl}",
+                "%": "{Alt}",
+                "+": "{Shift}",
+            }[text[0]]
+            text = text[1:]
+        if text.startswith("{") and text.endswith("}"):
+            body = text[1:-1]
+            if len(body) > 1:
+                body = body.capitalize()
+        else:
+            body = text
+        auto.SendKeys(f"{modifiers}{body}", interval=0.0, waitTime=0.05)
 
     def window_text_snapshot(self, node: ControlNode) -> str:
         """Return the window's textual content (not its title)."""
@@ -1019,6 +1055,116 @@ class UiaClient:
             "value": value,
         }
 
+    def type_text(
+        self,
+        window: str,
+        text: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+        pid: int | None = None,
+    ) -> dict:
+        """Type literal text into a window/control without key-chord parsing.
+
+        Unlike :meth:`press_key`, ``+`` and ``^`` are ordinary characters here,
+        so expressions such as ``12+34=`` reach programs that accept typed
+        input (Windows Calculator is the canonical example).
+        """
+        if not str(text):
+            raise UiaError("要键入的文本不能为空", code="INVALID_KEY")
+        root = self._walk_window(window, pid=pid)
+        node, located_by = self._resolve_target(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+            require=False,
+        )
+        self._call(lambda: self.backend.force_foreground(root))
+        settle = self.config.humanize.focus_settle_ms
+        if settle > 0:
+            time.sleep(settle / 1000.0)
+        if node is not root:
+            try:
+                self._call(lambda: self.backend.focus(node))
+            except Exception:  # noqa: BLE001 - focus is best effort
+                pass
+        self._call(lambda: self.backend.type_text(node, str(text)))
+        self.humanize.sleep_post_click()
+        result: dict[str, Any] = {
+            "window": root.name,
+            "text": str(text),
+            "located_by": located_by,
+            "method": "type",
+        }
+        if node is not root:
+            result["control"] = {
+                "name": node.name,
+                "automation_id": node.automation_id,
+                "control_type": node.control_type,
+            }
+        return result
+
+
+    def press_key(
+        self,
+        window: str,
+        keys: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+        pid: int | None = None,
+    ) -> dict:
+        """Send a key chord (``ctrl+s``, ``enter``) to a window or control.
+
+        Key input always goes to the foreground window, so the target is
+        brought forward first — same guard as simulated typing.
+        """
+        normalised = normalize_keys(keys)
+        root = self._walk_window(window, pid=pid)
+        node, located_by = self._resolve_target(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+            require=False,
+        )
+        self._call(lambda: self.backend.force_foreground(root))
+        settle = self.config.humanize.focus_settle_ms
+        if settle > 0:
+            time.sleep(settle / 1000.0)
+        if node is not root:
+            try:
+                self._call(lambda: self.backend.focus(node))
+            except Exception:  # noqa: BLE001 - focus is best effort
+                pass
+        self._call(lambda: self.backend.send_keys(node, normalised))
+        self.humanize.sleep_post_click()
+        result: dict[str, Any] = {
+            "window": root.name,
+            "keys": str(keys),
+            "normalized": normalised,
+            "located_by": located_by,
+            "method": "keys",
+        }
+        if node is not root:
+            result["control"] = {
+                "name": node.name,
+                "automation_id": node.automation_id,
+                "control_type": node.control_type,
+            }
+        return result
+
 
 # --------------------------------------------------------------------------
 # Helpers
@@ -1026,6 +1172,94 @@ class UiaClient:
 
 
 _TEXT_CONTROL_TYPES = ("document", "edit", "textbox", "text")
+
+#: Named keys accepted by :func:`normalize_keys`, mapped to pywinauto syntax.
+_KEY_ALIASES = {
+    "enter": "{ENTER}",
+    "return": "{ENTER}",
+    "tab": "{TAB}",
+    "esc": "{ESC}",
+    "escape": "{ESC}",
+    "space": "{SPACE}",
+    "backspace": "{BACKSPACE}",
+    "delete": "{DELETE}",
+    "del": "{DELETE}",
+    "insert": "{INSERT}",
+    "home": "{HOME}",
+    "end": "{END}",
+    "pageup": "{PGUP}",
+    "pagedown": "{PGDN}",
+    "pgup": "{PGUP}",
+    "pgdn": "{PGDN}",
+    "up": "{UP}",
+    "down": "{DOWN}",
+    "left": "{LEFT}",
+    "right": "{RIGHT}",
+    "win": "{VK_LWIN}",
+}
+
+_MODIFIER_PREFIX = {"ctrl": "^", "control": "^", "alt": "%", "shift": "+"}
+
+
+#: Characters both pywinauto and uiautomation treat as key syntax rather than
+#: literal text; they must be wrapped as ``{x}`` before simulated typing.
+_ESCAPE_CHARS = "+^%~(){}[]"
+
+
+def escape_literal_text(text: str) -> str:
+    """Escape ``+ ^ % ~ ( ) { } [ ]`` so ``text`` arrives as typed characters.
+
+    Both backends feed simulated input through a .NET ``SendKeys``-style parser,
+    so a literal ``12+34=`` would otherwise press the Shift modifier instead of
+    the ``+`` key.
+    """
+    return "".join("{" + char + "}" if char in _ESCAPE_CHARS else char for char in text)
+
+
+def normalize_keys(keys: str) -> str:
+    """Translate ``ctrl+s`` / ``enter`` / ``alt+f4`` into pywinauto key syntax.
+
+    Accepts the lowercase, human-readable form adapters use in ``press_key``
+    steps and returns the ``^s`` / ``{ENTER}`` / ``%{F4}`` form pywinauto wants.
+    A plain string without ``+`` that is already pywinauto syntax is passed
+    through untouched.
+    """
+    text = str(keys or "").strip()
+    if not text:
+        raise UiaError("按键不能为空", code="INVALID_KEY")
+
+    if "+" not in text:
+        key = text.lower()
+        if key in _KEY_ALIASES:
+            return _KEY_ALIASES[key]
+        if len(text) == 1:
+            return text
+        if key.startswith("f") and key[1:].isdigit():
+            return "{" + key.upper() + "}"
+        return text  # assume the caller already wrote pywinauto syntax
+
+    parts = [part.strip().lower() for part in text.split("+") if part.strip()]
+    if not parts:
+        raise UiaError("按键不能为空", code="INVALID_KEY")
+    *modifiers, final = parts
+    prefix = ""
+    for modifier in modifiers:
+        if modifier not in _MODIFIER_PREFIX:
+            raise UiaError(
+                f"不支持的修饰键 {modifier!r}，可用 ctrl / alt / shift",
+                code="INVALID_KEY",
+            )
+        prefix += _MODIFIER_PREFIX[modifier]
+    if final in _KEY_ALIASES:
+        body = _KEY_ALIASES[final]
+    elif len(final) == 1:
+        body = final
+    elif final.startswith("f") and final[1:].isdigit():
+        body = "{" + final.upper() + "}"
+    else:
+        raise UiaError(f"不支持的按键 {final!r}", code="INVALID_KEY")
+    return prefix + body
+
 
 
 def _force_foreground(node: ControlNode) -> bool:
