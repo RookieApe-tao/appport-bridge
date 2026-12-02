@@ -874,7 +874,10 @@ def build_adapter_draft(
             ms = args.get("ms", 0)
             param = parametrize.get(index)
             if param:
-                out["ms"] = ms
+                # 参数化必须落到 step 上：只声明参数却不写占位符，
+                # 回放时等待时长仍是被写死的录制值，参数形同虚设。
+                out["ms"] = f"{{{{{param}}}}}"
+                out["_parameterised"] = True
                 declared.setdefault(
                     param,
                     {

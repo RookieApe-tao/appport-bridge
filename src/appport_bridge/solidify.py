@@ -441,11 +441,15 @@ def _parse_step(raw: Any, label: str) -> dict:
             raise AdapterError(f"{label}.depth 超出范围 1–12")
 
     if "ms" in item and item["ms"] is not None:
-        if isinstance(item["ms"], bool) or not isinstance(item["ms"], int):
-            raise AdapterError(f"{label}.ms 必须是整数毫秒")
-        if item["ms"] < 0 or item["ms"] > 600_000:
-            raise AdapterError(f"{label}.ms 超出范围 0–600000")
-        step["ms"] = item["ms"]
+        value = item["ms"]
+        # 允许占位符（如 "{{pause}}"），回放时再解析成整数毫秒。
+        placeholder = isinstance(value, str) and _PLACEHOLDER.fullmatch(value.strip())
+        if not placeholder:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise AdapterError(f"{label}.ms 必须是整数毫秒或占位符")
+            if value < 0 or value > 600_000:
+                raise AdapterError(f"{label}.ms 超出范围 0–600000")
+        step["ms"] = value
 
     if "max_rows" in step:
         value = step["max_rows"]
@@ -756,8 +760,9 @@ class AdapterRunner:
         pid = window.get("pid")
 
         if action == "wait":
-            self.sleep(int(step["ms"]) / 1000.0)
-            return {"waited_ms": int(step["ms"])}
+            waited_ms = int(_substitute(step["ms"], scope))
+            self.sleep(waited_ms / 1000.0)
+            return {"waited_ms": waited_ms}
 
         if action == "list_windows":
             return {"windows": self.client.list_windows()}

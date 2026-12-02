@@ -71,10 +71,12 @@ tools:
 |--------|----------|------|
 | `click` | `locate` | 点击控件；UIA 失败自动降级为坐标点击 |
 | `set_text` | `text`（+`locate` 可选） | 优先 ValuePattern；失败降级为焦点+模拟键入 |
-| `read_value` | `locate` 可选 | 无 `locate` 时回退到窗口文本快照 |
+| `read_value` | `locate` 可选 | 无 `locate` 时回退到窗口文本快照；`max_rows`（0–5000）让列表容器按行读取 |
 | `press_key` | `keys` | 按键语法：`ctrl+s`、`enter`、`alt+f4`、`ctrl+shift+t` |
 | `type_text` | `text` | 字面量输入：`12+34=`。`+ ^ % ~ ( ) { } [ ]` 会自动转义 |
 | `wait` | `ms`（0–600000） | 睡一会儿，给界面反应时间 |
+
+`read_value` 的 `max_rows` 与 `wait` 的 `ms` 都接受整数或占位符（如 `max_rows: "{{limit}}"`、`ms: "{{pause}}"`）。用占位符时调用方传什么就按什么执行；写死整数则每次回放都用录制时的值。录制器 `--parametrize N=名字` 对这两类步骤都会写占位符，不会出现"声明了参数却仍用录制值"的空转。
 | `inspect_window` | 可选 `depth`（1–12） | 输出控件树，调试 adapter 时用 |
 | `list_windows` | — | 输出当前所有顶层窗口 |
 

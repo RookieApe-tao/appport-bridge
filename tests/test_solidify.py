@@ -266,6 +266,38 @@ def test_wait_step_is_recorded(client: UiaClient):
     assert envelope["data"]["steps"][0]["action"] == "wait"
 
 
+def test_wait_ms_accepts_placeholder_and_replays_substituted_value(client: UiaClient):
+    """{{pause}} 必须真的换成调用方给的整数毫秒，而不是当字面量 sleep。"""
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["params"].append(
+        {"name": "pause", "type": "int", "description": "停顿", "required": True, "default": None}
+    )
+    data["tools"][0]["steps"].insert(0, {"action": "wait", "ms": "{{pause}}"})
+    slept: list[float] = []
+    runner = AdapterRunner(client, parse_adapter(data), sleep=slept.append)
+    envelope = runner.run("write_note", {"text": "x", "pause": 120})
+    assert envelope["ok"] is True
+    assert slept == [0.12]
+    assert envelope["data"]["steps"][0]["action"] == "wait"
+
+
+@pytest.mark.parametrize(
+    ("ms", "needle"),
+    [
+        ("not-a-number", "必须是整数毫秒或占位符"),
+        (-1, "超出范围"),
+        (600_001, "超出范围"),
+        (True, "必须是整数毫秒或占位符"),
+    ],
+)
+def test_wait_ms_rejects_bad_values(ms, needle):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"].insert(0, {"action": "wait", "ms": ms})
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert needle in str(excinfo.value)
+
+
 def test_click_and_press_key_steps_reach_the_client(client: UiaClient, fake_backend):
     data = json.loads(json.dumps(MINIMAL))
     data["tools"][0]["steps"] = [

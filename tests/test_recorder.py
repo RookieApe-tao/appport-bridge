@@ -364,6 +364,44 @@ def test_build_adapter_draft_wait_step_does_not_warn(tmp_path):
     assert warnings == []
 
 
+def test_build_adapter_draft_wait_step_parametrized_writes_placeholder(tmp_path):
+    # 参数化必须落到 step 上：只声明参数不写占位符，回放时等待时长仍写死，
+    # 参数就成了摆设（这是修掉的既有 bug）。
+    session = _session(
+        tmp_path,
+        [
+            _click_step(),
+            {"action": "wait", "args": {"window": WINDOW, "ms": 200}, "selector": {}},
+        ],
+    )
+    doc, warnings = build_adapter_draft(session, tool="poke_then_wait", parametrize={1: "pause"})
+    tool = doc["tools"][0]
+    assert tool["steps"][1] == {"action": "wait", "ms": "{{pause}}"}
+    assert tool["params"] == [
+        {
+            "name": "pause",
+            "type": "int",
+            "description": "第 2 步等待的毫秒数",
+            "required": True,
+            "default": None,
+        }
+    ]
+    assert warnings == []
+
+
+def test_build_adapter_draft_wait_placeholder_dumps_and_validates(tmp_path):
+    session = _session(
+        tmp_path,
+        [{"action": "wait", "args": {"window": WINDOW, "ms": 200}, "selector": {}}],
+    )
+    doc, _ = build_adapter_draft(session, tool="pause_a_bit", parametrize={0: "pause"})
+    text = dump_adapter_yaml(doc)
+    assert "ms: '{{pause}}'" in text or 'ms: "{{pause}}"' in text
+    adapter = parse_adapter(yaml.safe_load(text))
+    assert adapter.tool("pause_a_bit")["steps"][0]["ms"] == "{{pause}}"
+    assert validate_adapter([adapter])["ok"] is True
+
+
 def test_build_adapter_draft_skips_inspect_and_warns(tmp_path):
     session = _session(
         tmp_path,
