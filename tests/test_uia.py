@@ -14,8 +14,10 @@ from appport_bridge.uia import (
     UiaError,
     UiaTimeoutError,
     WINDOW_LOOKUP_ATTEMPTS,
+    WindowAmbiguousError,
     WindowNotFoundError,
 )
+from conftest import FakeWindowHandle
 
 WINDOW = "假记事本"
 
@@ -613,3 +615,115 @@ def test_read_value_without_max_rows_keeps_legacy_shape(client, fake_backend):
     assert result["source"] == "control"
     assert result["value"] == "hello"
     assert "rows" not in result
+
+
+# ------------------------------------------------- --pid 作为窗口约束（不是兜底）
+
+
+def _two_same_prefix_windows(pid_a: int = 21764, pid_b: int = 38756) -> list[ControlNode]:
+    """验收方复现用的形状：同前缀、同进程类的两个窗口，pid 不同。"""
+    return [
+        ControlNode(
+            control_type="Window",
+            name="alpha 笔记 - Notepad",
+            class_name="Notepad",
+            rect=Rect(100, 100, 500, 400),
+            handle=FakeWindowHandle("alpha", pid_a),
+        ),
+        ControlNode(
+            control_type="Window",
+            name="alpha 副本 - Notepad",
+            class_name="Notepad",
+            rect=Rect(600, 100, 1000, 400),
+            handle=FakeWindowHandle("beta", pid_b),
+        ),
+    ]
+
+
+def test_find_window_pid_scopes_before_title(client: UiaClient, fake_backend):
+    """给了 pid 就不能再"标题命中就返回"：必须只在 pid 的子集里匹配。"""
+    fake_backend.list_windows = (  # type: ignore[method-assign]
+        lambda: _two_same_prefix_windows()
+    )
+    node = client._find_window("alpha", pid=38756)
+    assert node.name == "alpha 副本 - Notepad"
+
+    node = client._find_window("alpha", pid=21764)
+    assert node.name == "alpha 笔记 - Notepad"
+
+
+def test_find_window_pid_only_returns_single_window(client: UiaClient, fake_backend):
+    fake_backend.list_windows = (  # type: ignore[method-assign]
+        lambda: _two_same_prefix_windows()
+    )
+    node = client._find_window("", pid=21764)
+    assert node.name == "alpha 笔记 - Notepad"
+
+
+def test_find_window_pid_only_multiple_windows_raises_ambiguous(
+    client: UiaClient, fake_backend
+):
+    """一个进程多个窗口时不能随便挑，必须让调用方用标题消歧。"""
+
+    def two_windows() -> list[ControlNode]:
+        return [
+            ControlNode(
+                control_type="Window",
+                name="标签一 - 文件资源管理器",
+                class_name="CabinetWClass",
+                rect=Rect(0, 0, 800, 600),
+                handle=FakeWindowHandle("tab-a", 555),
+            ),
+            ControlNode(
+                control_type="Window",
+                name="标签二 - 文件资源管理器",
+                class_name="CabinetWClass",
+                rect=Rect(0, 0, 800, 600),
+                handle=FakeWindowHandle("tab-b", 555),
+            ),
+        ]
+
+    fake_backend.list_windows = two_windows  # type: ignore[method-assign]
+    with pytest.raises(WindowAmbiguousError) as excinfo:
+        client._find_window("", pid=555)
+    assert excinfo.value.code == "WINDOW_AMBIGUOUS"
+    assert "2 个窗口" in str(excinfo.value)
+    assert "--window" in str(excinfo.value)
+
+
+def test_find_window_pid_and_title_must_both_match(client: UiaClient, fake_backend):
+    """pid 命中但标题不在该进程里 → 报错，绝不退到别的 pid 的同名窗口。"""
+    fake_backend.list_windows = (  # type: ignore[method-assign]
+        lambda: _two_same_prefix_windows()
+    )
+    with pytest.raises(WindowNotFoundError) as excinfo:
+        client._find_window("alpha 副本", pid=21764)
+    assert excinfo.value.code == "WINDOW_NOT_FOUND"
+    assert "pid=21764" in str(excinfo.value)
+
+
+def test_find_window_unknown_pid_reports_not_found(client: UiaClient, fake_backend):
+    fake_backend.list_windows = (  # type: ignore[method-assign]
+        lambda: _two_same_prefix_windows()
+    )
+    with pytest.raises(WindowNotFoundError) as excinfo:
+        client._find_window("alpha", pid=999999)
+    assert "pid=999999" in str(excinfo.value)
+
+
+def test_find_window_without_any_constraint_raises(client: UiaClient):
+    with pytest.raises(WindowNotFoundError) as excinfo:
+        client._find_window("")
+    assert "请用 --window / --pid" in str(excinfo.value)
+
+
+def test_inspect_window_pid_does_not_fall_back_to_prefix_match(
+    client: UiaClient, fake_backend
+):
+    """验收方原始复现：标题前缀命中 beta，但 --pid 指向 alpha，必须拿 alpha。"""
+    fake_backend.list_windows = (  # type: ignore[method-assign]
+        lambda: _two_same_prefix_windows()
+    )
+    fake_backend.load_children = lambda node, max_depth=None, max_children=0: None  # type: ignore[method-assign]
+    report = client.inspect_window("alpha", pid=21764, max_depth=1)
+    assert report["window"]["name"] == "alpha 笔记 - Notepad"

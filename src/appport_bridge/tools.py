@@ -59,7 +59,7 @@ _WINDOW_PARAM = {
 _PID_PARAM = {
     "name": "pid",
     "type": "int",
-    "description": "按进程 ID 选择窗口；与 window 同时给出时 window 优先",
+    "description": "按进程 ID 选择窗口；与 window 同时给出时两者都必须匹配",
     "required": False,
     "default": None,
 }

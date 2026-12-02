@@ -33,6 +33,7 @@ __all__ = [
     "UiaError",
     "UiaTimeoutError",
     "WindowNotFoundError",
+    "WindowAmbiguousError",
     "ControlNotFoundError",
     "PywinautoBackend",
     "UiautomationBackend",
@@ -65,6 +66,17 @@ class UiaTimeoutError(UiaError):
 class WindowNotFoundError(UiaError):
     def __init__(self, message: str) -> None:
         super().__init__(message, code="WINDOW_NOT_FOUND")
+
+
+class WindowAmbiguousError(UiaError):
+    """给定的筛选条件（例如只有 ``--pid``）命中了多个窗口，必须让调用方消歧。
+
+    这类错误**不能**用"随便挑一个"糊过去：桌面软件同名窗口很常见，猜错的代价
+    是操作到别人的窗口。所以只在调用方给的约束真的收敛不了时才抛。
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="WINDOW_AMBIGUOUS")
 
 
 class ControlNotFoundError(UiaError):
@@ -900,22 +912,61 @@ class UiaClient:
         raise last
 
     def _find_window_once(self, window: str, *, pid: int | None = None) -> ControlNode:
+        """按调用方给的约束挑唯一窗口，绝不在约束之外兜底。
+
+        语义（与 CLI 的 ``--window`` / ``--pid`` 文案一致）：
+
+        * 两者都给：pid 先收窄，标题再在子集里匹配，两者都必须满足；
+        * 只给 pid：在该进程的窗口里选，命中多个就抛 ``WINDOW_AMBIGUOUS``
+          让调用方消歧——桌面软件同名窗口很常见，随便挑一个会操作错窗口；
+        * 只给标题：在全部窗口里按标题匹配（旧的单约束用法）；
+        * 都不给：抛 ``WINDOW_NOT_FOUND``，由上层决定要不要退回前台窗口。
+        """
         windows = self._call(self.backend.list_windows)
         if not windows:
             raise WindowNotFoundError("未枚举到任何顶层窗口")
-        # 只给 pid 时按进程匹配，不要用空标题去撞所有窗口
-        if window and window.strip():
-            for node in windows:
-                if node.name == window:
-                    return node
-            lowered = window.lower()
-            for node in windows:
-                if node.name and lowered in node.name.lower():
-                    return node
+        needle = window.strip() if window else ""
+        # pid 是硬约束而不是兜底：先收窄，后面的标题匹配只在子集里进行。
         if pid is not None:
-            for node in windows:
-                if _node_pid(self.backend, node) == pid:
-                    return node
+            scoped = [
+                node
+                for node in windows
+                if _node_pid(self.backend, node) == pid
+            ]
+            if not scoped:
+                titles = ", ".join(repr(node.name) for node in windows[:8])
+                raise WindowNotFoundError(
+                    f"未找到 pid={pid} 的窗口；当前可用窗口: {titles}"
+                )
+        else:
+            scoped = list(windows)
+
+        if not needle:
+            if pid is None:
+                raise WindowNotFoundError(
+                    "未指定窗口标题或 pid：请用 --window / --pid 指定目标窗口"
+                )
+            if len(scoped) > 1:
+                titles = ", ".join(repr(node.name) for node in scoped[:8])
+                raise WindowAmbiguousError(
+                    f"pid={pid} 匹配到 {len(scoped)} 个窗口（{titles}），"
+                    "请同时用 --window 指定标题"
+                )
+            return scoped[0]
+
+        for node in scoped:
+            if node.name == window:
+                return node
+        lowered = needle.lower()
+        fuzzy = [node for node in scoped if node.name and lowered in node.name.lower()]
+        if fuzzy:
+            return fuzzy[0]
+        if pid is not None:
+            titles = ", ".join(repr(node.name) for node in scoped[:8]) or "无"
+            raise WindowNotFoundError(
+                f"pid={pid} 的子窗口里未找到标题包含 {window!r} 的窗口；"
+                f"该进程的窗口: {titles}"
+            )
         titles = ", ".join(repr(node.name) for node in windows[:8])
         raise WindowNotFoundError(
             f"未找到标题包含 {window!r} 的窗口；当前可用窗口: {titles}"

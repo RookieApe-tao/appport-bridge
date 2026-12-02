@@ -8,6 +8,26 @@ from appport_bridge.config import Config
 from appport_bridge.uia import ControlNode, Rect
 
 
+#: 顶层窗口句柄：既要能当字符串键用（values/focused_ids），又要像真实 UIA 句柄
+#: 一样暴露 ``process_id``——``--pid`` 是硬约束，没有 pid 就筛不出窗口。
+NOTEPAD_PID = 4242
+OTHER_PID = 4343
+
+
+class FakeWindowHandle:
+    """Minimal stand-in for a pywinauto ``UIAWrapper`` of a top-level window."""
+
+    def __init__(self, name: str, process_id: int) -> None:
+        self.name = name
+        self.process_id = process_id
+
+    def __str__(self) -> str:
+        return self.name
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"FakeWindowHandle({self.name!r}, pid={self.process_id})"
+
+
 def make_list_windows() -> list[ControlNode]:
     return [
         ControlNode(
@@ -15,14 +35,14 @@ def make_list_windows() -> list[ControlNode]:
             name="假记事本 - Notepad",
             class_name="Notepad",
             rect=Rect(100, 100, 900, 700),
-            handle="fake-notepad",
+            handle=FakeWindowHandle("fake-notepad", NOTEPAD_PID),
         ),
         ControlNode(
             control_type="Window",
             name="别的窗口",
             class_name="Other",
             rect=Rect(0, 0, 10, 10),
-            handle="fake-other",
+            handle=FakeWindowHandle("fake-other", OTHER_PID),
         ),
     ]
 
