@@ -121,10 +121,10 @@ steps:
 - action: read_value
   locate: {automation_id: CalculatorResults}
   expect:
-    value: 46            # 字符串用"包含"比较
+    value: 46            # value 字段用"包含"比较
 ```
 
-- 字符串字段用**包含**匹配，其余类型精确比较。
+- 只有 `value` 字段做**包含**匹配（`期望串 in str(实际值)`）；其余字段（如 `method`、`source`、`ok`）是**精确比较**。
 - expect 里的字符串同样支持占位符。
 - 失败 → 整体 `{"ok": false, "error": {"code": "ADAPTER_EXPECT", "message": "第 N 步校验失败：..."}}`。
 
@@ -148,9 +148,12 @@ steps:
 {"ok": false, "error": {"code": "WINDOW_NOT_FOUND", "message": "..."}}
 ```
 
-常见错误码：`ADAPTER_INVALID`、`ADAPTER_UNSUPPORTED_FORMAT`、`ADAPTER_PLACEHOLDER`、
-`ADAPTER_EXPECT`、`WINDOW_NOT_FOUND`、`WINDOW_AMBIGUOUS`、`INVALID_ARGUMENT`、
-`UNKNOWN_TOOL`、`CONTROL_NOT_FOUND`、`UIA_TIMEOUT`、`BACKEND_MISSING`。
+常见错误码：`ADAPTER_INVALID`、`ADAPTER_UNSUPPORTED_FORMAT`、`ADAPTER_UNSUPPORTED_ACTION`、
+`ADAPTER_PLACEHOLDER`、`ADAPTER_EXPECT`、`WINDOW_NOT_FOUND`、`WINDOW_AMBIGUOUS`、
+`INVALID_ARGUMENT`、`UNKNOWN_TOOL`、`CONTROL_NOT_FOUND`、`UIA_TIMEOUT`、`BACKEND_MISSING`。
+
+其中 `ADAPTER_UNSUPPORTED_ACTION` 是运行时兜底：加载期已经拒绝未知 action（`ADAPTER_INVALID`），
+但若步骤在加载后被改坏或走了未实现的分支，执行到那一步会以该码报错，而不是静默跳过。
 
 ## 7. 调试工作流
 
