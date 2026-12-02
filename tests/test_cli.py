@@ -118,3 +118,30 @@ def test_main_returns_zero_on_success(monkeypatch):
         cli, "run_tool", lambda name, args, config=None: {"ok": True, "data": {}}
     )
     assert cli.main(["list-windows"]) == 0
+
+
+def test_version_option_prints_package_version(app, runner):
+    from appport_bridge import __version__
+
+    result = runner.invoke(app, ["--version"])
+    assert result.exit_code == 0
+    assert "appport-bridge" in result.output
+    assert result.output.strip().split()[-1]
+
+
+def test_package_version_falls_back_to_source_tree(monkeypatch):
+    from importlib import metadata
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(cli.metadata, "version", missing)
+    assert cli.package_version() == __import__(
+        "appport_bridge"
+    ).__version__
+
+
+def test_version_flag_short_form(app, runner):
+    result = runner.invoke(app, ["-V"])
+    assert result.exit_code == 0
+    assert result.output.startswith("appport-bridge ")

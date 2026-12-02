@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+from importlib import metadata
 from typing import Any, List, Optional
 
 import typer
@@ -36,7 +37,18 @@ from .solidify import (
 from .tools import TOOL_DEFINITIONS, run_tool
 from .uia import UiaClient
 
-__all__ = ["app", "build_typer_app", "main"]
+__all__ = ["app", "build_typer_app", "main", "package_version"]
+
+
+def package_version() -> str:
+    """Read the installed distribution version, falling back to the source tree."""
+    try:
+        return metadata.version("appport-bridge")
+    except metadata.PackageNotFoundError:  # pragma: no cover - 源码树直接运行
+        from . import __version__
+
+        return __version__
+
 
 _PY_TYPES: dict[str, Any] = {
     "str": str,
@@ -127,12 +139,28 @@ def _dispatch_command(name: str, args: dict[str, Any]) -> None:
     _emit(run_tool(name, arguments, config=config))
 
 
+def _version_callback(value: bool) -> None:
+    if not value:
+        return
+    typer.echo(f"appport-bridge {package_version()}")
+    raise typer.Exit(code=0)
+
+
 @app.callback()
 def _root(
     config: Optional[str] = typer.Option(
         None,
         "--config",
         help="config.toml 路径，默认项目根目录的 config.toml",
+        show_default=False,
+    ),
+    version: Optional[bool] = typer.Option(
+        None,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="显示版本号并退出",
         show_default=False,
     ),
 ) -> None:
