@@ -27,6 +27,7 @@ import json
 import sys
 from typing import Any, Mapping, Sequence
 
+from . import __version__
 from .config import Config, ConfigError, load_config
 from .solidify import (
     Adapter,
@@ -50,7 +51,8 @@ __all__ = [
 ]
 
 SERVER_NAME = "appport-bridge"
-SERVER_VERSION = "0.2.0"
+#: 与包版本保持一致，避免发版时两处数字漂移（`tests/test_smoke.py` 会核对 pyproject）。
+SERVER_VERSION = __version__
 
 #: name -> JSON Schema, generated once from the primitive ToolDefinitions.
 SCHEMAS: dict[str, dict[str, Any]] = {
