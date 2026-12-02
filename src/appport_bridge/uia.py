@@ -229,23 +229,38 @@ class UiaBackend(Protocol):
 
 
 class _GuardedWorker:
-    """Run every backend call on one dedicated, COM-initialised thread."""
+    """Run every backend call on one dedicated, COM-initialised thread.
+
+    UIA 调用卡住时 Python 侧**无法**把它打断（COM 是阻塞在跨进程
+    SendMessage 上），所以超时后只能「弃用这条线程」：每次超时都把当前
+    线程和它的队列一起退役，下一次调用另起一条干净线程。
+
+    早期实现是所有调用共用一个队列 + 一条线程，超时后那条卡死的线程
+    仍然在消费队列，于是后续每一次调用都排在它后面依次超时——**一次
+    超时就把整个 client 永久废掉**。demo 里"间歇性 UIA_TIMEOUT"就是
+    这个连锁反应，不是目标软件慢。
+    """
 
     def __init__(self, timeout_s: float) -> None:
         self.timeout_s = timeout_s
-        self._queue: queue.Queue[Any] = queue.Queue()
+        self._queue: queue.Queue[Any] | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
-    def _ensure_thread(self) -> None:
+    def _ensure_thread(self) -> queue.Queue[Any]:
         if self._thread is not None and self._thread.is_alive():
-            return
+            assert self._queue is not None
+            return self._queue
+        # 新建一条线程，并配一条属于它的队列：旧线程即使还卡着，
+        # 也只会消费旧队列，不会抢走新任务。
+        self._queue = queue.Queue()
         self._thread = threading.Thread(
-            target=self._loop, name="appport-uia", daemon=True
+            target=self._loop, args=(self._queue,), name="appport-uia", daemon=True
         )
         self._thread.start()
+        return self._queue
 
-    def _loop(self) -> None:
+    def _loop(self, work: "queue.Queue[Any]") -> None:
         try:
             import comtypes
 
@@ -253,7 +268,7 @@ class _GuardedWorker:
         except Exception:  # pragma: no cover - best effort
             pass
         while True:
-            job = self._queue.get()
+            job = work.get()
             if job is None:
                 return
             fn, box, done = job
@@ -264,13 +279,20 @@ class _GuardedWorker:
             finally:
                 done.set()
 
+    def _retire_thread(self) -> None:
+        """放弃当前线程（它可能永远卡在 COM 调用里），下次调用另起一条。"""
+        self._thread = None
+        self._queue = None
+
     def call(self, fn: Callable[[], Any]) -> Any:
         box: dict[str, Any] = {}
         done = threading.Event()
         with self._lock:
-            self._ensure_thread()
-            self._queue.put((fn, box, done))
+            work = self._ensure_thread()
+            work.put((fn, box, done))
         if not done.wait(self.timeout_s):
+            with self._lock:
+                self._retire_thread()
             raise UiaTimeoutError(
                 f"UI Automation 调用超过 {self.timeout_s * 1000:.0f} ms 未返回"
             )
@@ -735,6 +757,9 @@ class UiaClient:
         UIA 枚举偶发会出现“窗口刚被列出又瞬间枚举不到”的情况（应用切前台、
         标签页重建、进程刚启动）。第一次失败后短暂等待再试一次，仍然找不到
         才抛 WINDOW_NOT_FOUND，避免把瞬态问题直接暴露给 agent。
+
+        ``UIA_TIMEOUT`` 也重试一次：超时后 ``_GuardedWorker`` 会把卡住的那条
+        线程退役，第二次调用走的是全新线程，所以重试是有意义的而不是干等。
         """
         total = WINDOW_LOOKUP_ATTEMPTS if attempts is None else attempts
         delay = WINDOW_LOOKUP_RETRY_DELAY_S if retry_delay is None else retry_delay
@@ -747,6 +772,10 @@ class UiaClient:
                 last = exc
                 if attempt + 1 >= total:
                     break
+                time.sleep(delay)
+            except UiaTimeoutError:
+                if attempt + 1 >= total:
+                    raise
                 time.sleep(delay)
         assert last is not None
         raise last

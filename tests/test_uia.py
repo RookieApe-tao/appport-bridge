@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from appport_bridge.uia import (
@@ -10,6 +12,7 @@ from appport_bridge.uia import (
     Rect,
     UiaClient,
     UiaError,
+    UiaTimeoutError,
     WINDOW_LOOKUP_ATTEMPTS,
     WindowNotFoundError,
 )
@@ -323,3 +326,71 @@ def test_uiautomation_backend_falls_back_to_physical_click():
     handle.GetPattern = lambda _pid: None  # type: ignore[attr-defined]
     backend.click(_node_with(handle))
     assert handle.clicked == 1
+
+
+# --------------------------------------------------------------------------
+# Timeout guard: a stuck call must not poison every later call.
+# --------------------------------------------------------------------------
+
+
+def test_guarded_worker_retires_stuck_thread_after_timeout():
+    """超时后必须换一条干净线程，否则整个 client 会被那一次卡死永久拖垮。
+
+    历史 bug：所有调用共用一个队列 + 一条线程，超时后卡死的线程仍在消费
+    队列，后续每次调用都排队等它，于是每次都超时——一次 UIA_TIMEOUT 就能
+    让 UiaClient 从此再也调不通任何东西。
+    """
+    from appport_bridge.uia import _GuardedWorker
+
+    worker = _GuardedWorker(0.2)
+
+    def stuck() -> str:
+        time.sleep(2.0)
+        return "never"
+
+    with pytest.raises(UiaTimeoutError):
+        worker.call(stuck)
+
+    # 卡住的调用还挂在老线程上，但新调用必须立刻能跑。
+    assert worker.call(lambda: "recovered") == "recovered"
+    assert worker.call(lambda: "still fine") == "still fine"
+
+
+def test_guarded_worker_forwards_exceptions():
+    from appport_bridge.uia import _GuardedWorker
+
+    worker = _GuardedWorker(1.0)
+
+    def boom() -> None:
+        raise ValueError("backend exploded")
+
+    with pytest.raises(ValueError, match="backend exploded"):
+        worker.call(boom)
+    # 异常不是超时，线程应当继续复用（没有卡住）。
+    assert worker.call(lambda: 42) == 42
+
+
+def test_find_window_resilient_retries_after_timeout(fake_backend, client):
+    """窗口枚举超时也应重试一次（新线程通常就通了）。"""
+    original = fake_backend.list_windows
+    calls = {"n": 0}
+
+    def flaky() -> list[ControlNode]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise UiaTimeoutError("模拟枚举超时")
+        return original()
+
+    fake_backend.list_windows = flaky  # type: ignore[method-assign]
+    node = client._find_window_resilient(WINDOW, retry_delay=0.0)
+    assert node.name == "假记事本 - Notepad"
+    assert calls["n"] == 2
+
+
+def test_find_window_resilient_reraises_timeout_when_always_stuck(fake_backend, client):
+    def always_timeout() -> list[ControlNode]:
+        raise UiaTimeoutError("一直超时")
+
+    fake_backend.list_windows = always_timeout  # type: ignore[method-assign]
+    with pytest.raises(UiaTimeoutError):
+        client._find_window_resilient(WINDOW, retry_delay=0.0)
