@@ -83,6 +83,99 @@ def kill(process: subprocess.Popen | None) -> None:
     )
 
 
+def kill_image(image_name: str) -> None:
+    """按镜像名兜底结束进程。
+
+    UWP / MSIX 应用（计算器、画图）里 ``calc.exe``、``mspaint.exe`` 只是启动器，
+    真正持有窗口的是 ``CalculatorApp.exe`` / ``ApplicationFrameHost.exe``，
+    杀掉启动器的 pid 根本关不掉窗口。
+    """
+    subprocess.run(
+        ["taskkill", "/F", "/IM", image_name],
+        capture_output=True,
+        check=False,
+    )
+
+
+def close_window_gracefully(item: dict) -> bool:
+    """向窗口发 WM_CLOSE，返回是否发出。
+
+    比 taskkill 温和：ApplicationFrameHost 可能是多个 UWP 窗口共用的宿主，
+    直接杀进程会连累别的应用；先请求窗口自己关闭。
+    """
+    try:  # pragma: no cover - 依赖 pywin32，缺失时退回 taskkill
+        import win32con
+        import win32gui
+        import win32process
+    except ImportError:  # pragma: no cover
+        return False
+
+    title = item.get("title") or ""
+    class_name = item.get("class_name") or ""
+    pid = item.get("pid")
+    matched: list[int] = []
+
+    def _enum(hwnd, _extra) -> None:  # pragma: no cover - 真机路径
+        if not win32gui.IsWindowVisible(hwnd):
+            return
+        if title and win32gui.GetWindowText(hwnd) != title:
+            return
+        if class_name and win32gui.GetClassName(hwnd) != class_name:
+            return
+        if pid and win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+            return
+        matched.append(hwnd)
+
+    win32gui.EnumWindows(_enum, None)
+    for hwnd in matched:
+        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    return bool(matched)
+
+
+def close_windows(
+    config,
+    *,
+    needle: str = "",
+    class_name: str | None = None,
+    attempts: int = 3,
+) -> dict:
+    """按 ``list_windows`` 报出的窗口收尾，返回清理报告。
+
+    先发 WM_CLOSE，窗口还在就 taskkill 掉**窗口所属的 pid**（不是启动器 pid）。
+    这样即使 UWP 启动器与宿主不同进程、或者 Windows 11 记事本一个进程挂多个
+    标签页，也能把 probe 打开的东西收干净。
+    """
+    report: dict = {"attempts": 0, "closed": [], "forced": [], "remaining": 0}
+    for attempt in range(1, max(1, attempts) + 1):
+        matches = windows_matching(config, class_name=class_name, needle=needle)
+        if not matches:
+            report["attempts"] = attempt - 1
+            return report
+        report["attempts"] = attempt
+        for item in matches:
+            pid = item.get("pid")
+            title = item.get("title") or ""
+            graceful = close_window_gracefully(item)
+            record = {"pid": pid, "title": title, "attempt": attempt,
+                      "method": "wm_close" if graceful else "taskkill"}
+            report["closed"].append(record)
+            time.sleep(0.6)
+            # 窗口还在就按窗口 pid 强杀；启动器 pid 对 UWP 无效，必须用这个 pid。
+            still = windows_matching(config, class_name=class_name, needle=needle)
+            if still and pid:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    check=False,
+                )
+                report["forced"].append({"pid": pid, "title": title})
+                time.sleep(0.4)
+    report["remaining"] = len(
+        windows_matching(config, class_name=class_name, needle=needle)
+    )
+    return report
+
+
 def walk(node):
     yield node
     for child in node.get("children") or []:
@@ -176,7 +269,11 @@ def probe_notepad(config) -> dict:
         )
         return {"target": "notepad", "result": "通过" if passed else "部分通过", "steps": steps}
     finally:
+        # Win11 记事本一个进程挂多个标签页，先按窗口收尾再杀启动器。
+        # 用文档名收窄，别把用户自己开着的记事本一起关掉。
+        cleanup = close_windows(config, class_name="Notepad", needle=doc.stem)
         kill(process)
+        steps.append({"step": "cleanup", "report": cleanup})
         doc.unlink(missing_ok=True)
         try:
             workdir.rmdir()
@@ -268,7 +365,13 @@ def probe_calc(config) -> dict:
         passed = all(c["ok"] for c in clicks) and isinstance(value, str) and "3" in value
         return {"target": "calc", "result": "通过" if passed else "部分通过", "steps": steps}
     finally:
+        # calc.exe 只是 UWP 启动器；按 list_windows 报出的窗口 pid 收尾，
+        # 再对 CalculatorApp.exe 兜底，避免留下孤儿进程与未关闭窗口。
+        cleanup = close_windows(config, class_name="ApplicationFrameWindow", needle="计算器")
         kill(process)
+        kill_image("CalculatorApp.exe")
+        steps.append({"step": "cleanup", "report": cleanup})
+        steps.append({"step": "cleanup-image", "image": "CalculatorApp.exe"})
 
 
 # --------------------------------------------------------------------------
@@ -360,7 +463,11 @@ def probe_mspaint(config) -> dict:
             "steps": steps,
         }
     finally:
+        # mspaint.exe 同样是 UWP 启动器，按窗口 pid 收尾再兜底镜像名。
+        cleanup = close_windows(config, needle="画图")
         kill(process)
+        kill_image("mspaint.exe")
+        steps.append({"step": "cleanup", "report": cleanup})
 
 
 # --------------------------------------------------------------------------
@@ -445,7 +552,9 @@ def probe_explorer(config) -> dict:
     finally:
         if title:
             run_tool("click_control", {"window": title, "name": "关闭"}, config=config)
+        cleanup = close_windows(config, needle=workdir.name, class_name="CabinetWClass")
         kill(process)
+        steps.append({"step": "cleanup", "report": cleanup})
         time.sleep(0.5)
         try:
             (workdir / "a.txt").unlink(missing_ok=True)
@@ -528,7 +637,9 @@ def probe_wt(config) -> dict:
             "steps": steps,
         }
     finally:
+        cleanup = close_windows(config, class_name="CASCADIA_HOSTING_WINDOW_CLASS")
         kill(process)
+        steps.append({"step": "cleanup", "report": cleanup})
 
 
 # --------------------------------------------------------------------------
@@ -655,7 +766,11 @@ def probe_everything(config) -> dict:
             "steps": steps,
         }
     finally:
-        kill(process)
+        # 只关我们启动的实例；用户自己开着的 Everything 不动。
+        if process is not None:
+            cleanup = close_windows(config, class_name="EVERYTHING")
+            kill(process)
+            steps.append({"step": "cleanup", "report": cleanup})
 
 
 PROBES = {

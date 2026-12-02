@@ -8,7 +8,7 @@
         "ok": true,
         "window": {
           "title": "计算器",
-          "pid": 22672,
+          "pid": 33936,
           "class_name": "ApplicationFrameWindow",
           "control_type": "Window",
           "rect": {
@@ -88,7 +88,7 @@
       {
         "step": "read_value(automation_id=CalculatorResults) 就绪探测",
         "ok": true,
-        "value": "显示为 3"
+        "value": "显示为 0"
       },
       {
         "step": "click_control(1 + 2 =)",
@@ -125,6 +125,26 @@
         "ok": true,
         "source": "control",
         "value": "显示为 3"
+      },
+      {
+        "step": "cleanup",
+        "report": {
+          "attempts": 1,
+          "closed": [
+            {
+              "pid": 33936,
+              "title": "计算器",
+              "attempt": 1,
+              "method": "wm_close"
+            }
+          ],
+          "forced": [],
+          "remaining": 0
+        }
+      },
+      {
+        "step": "cleanup-image",
+        "image": "CalculatorApp.exe"
       }
     ]
   },
@@ -138,7 +158,7 @@
         "ok": true,
         "window": {
           "title": "Everything",
-          "pid": 40076,
+          "pid": 29348,
           "class_name": "EVERYTHING",
           "control_type": "Window",
           "rect": {
@@ -207,12 +227,28 @@
         "step": "read_value(automation_id=10020 结果列表)",
         "ok": true,
         "source": "control",
-        "value": "标头控件\n名称\n路径\n大小\n修改时间\nappport_bridge\nD:\\Project\\appport-bridge\\src\n2026/12/2 0:47"
+        "value": "D:\\Project\\appport-bridge\\src\n2026/12/2 9:26\nappport_bridge-0.2.0.dist-info\nC:\\Users\\Administrator\\AppData\\Local\\Temp\\appport-coinstall\\Lib\\site-packages\n2026/12/2 9:08\nD:\\Project\\appport-bridge\\.venv\\Lib\\site-packages\n2026/12/2 9:06\nappport_bridge.egg-info\n__editable__.appport_bridge-0.2.0.pth\n1 KB"
       },
       {
         "step": "read_value(automation_id=10010 状态栏)",
         "ok": true,
-        "value": "1 个对象"
+        "value": "6 个对象"
+      },
+      {
+        "step": "cleanup",
+        "report": {
+          "attempts": 1,
+          "closed": [
+            {
+              "pid": 29348,
+              "title": "appport_bridge - Everything",
+              "attempt": 1,
+              "method": "wm_close"
+            }
+          ],
+          "forced": [],
+          "remaining": 0
+        }
       }
     ]
   },
@@ -224,8 +260,8 @@
         "step": "list_windows",
         "ok": true,
         "window": {
-          "title": "appport-explorer-38528-1796144053229043300 - 文件资源管理器",
-          "pid": 37980,
+          "title": "appport-explorer-42404-1796174895953171300 - 文件资源管理器",
+          "pid": 28096,
           "class_name": "CabinetWClass",
           "control_type": "Window",
           "rect": {
@@ -271,12 +307,12 @@
           "named_controls": [
             {
               "control_type": "Window",
-              "name": "appport-explorer-38528-17961440532290433",
+              "name": "appport-explorer-42404-17961748959531713",
               "automation_id": ""
             },
             {
               "control_type": "Pane",
-              "name": "appport-explorer-38528-17961440532290433",
+              "name": "appport-explorer-42404-17961748959531713",
               "automation_id": ""
             },
             {
@@ -366,9 +402,18 @@
         "step": "set_text(name=地址栏) + 回读",
         "ok": true,
         "method": "value_pattern",
-        "value": "C:\\Users\\Public\\appport-explorer-38528-1796144053229043300",
+        "value": "C:\\Users\\Public\\appport-explorer-42404-1796174895953171300",
         "verified": true,
         "error": null
+      },
+      {
+        "step": "cleanup",
+        "report": {
+          "attempts": 0,
+          "closed": [],
+          "forced": [],
+          "remaining": 0
+        }
       }
     ]
   },
@@ -382,7 +427,7 @@
         "ok": true,
         "window": {
           "title": "无标题 - 画图",
-          "pid": 16700,
+          "pid": 41268,
           "class_name": "MSPaintApp",
           "control_type": "Window",
           "rect": {
@@ -548,6 +593,22 @@
         "ok": true,
         "source": "window_snapshot",
         "value": "100%"
+      },
+      {
+        "step": "cleanup",
+        "report": {
+          "attempts": 1,
+          "closed": [
+            {
+              "pid": 41268,
+              "title": "无标题 - 画图",
+              "attempt": 1,
+              "method": "wm_close"
+            }
+          ],
+          "forced": [],
+          "remaining": 0
+        }
       }
     ]
   },
@@ -560,7 +621,7 @@
         "ok": true,
         "window": {
           "title": "appport-demo.txt - Notepad",
-          "pid": 22536,
+          "pid": 40300,
           "class_name": "Notepad",
           "control_type": "Window",
           "rect": {
@@ -578,7 +639,7 @@
         "step": "inspect_window(max_depth=3)",
         "ok": true,
         "summary": {
-          "node_count": 31,
+          "node_count": 28,
           "control_types": [
             "Button",
             "Document",
@@ -598,16 +659,6 @@
             {
               "control_type": "Document",
               "name": "文本编辑器",
-              "automation_id": ""
-            },
-            {
-              "control_type": "Window",
-              "name": "弹出窗口",
-              "automation_id": ""
-            },
-            {
-              "control_type": "Window",
-              "name": "记事本",
               "automation_id": ""
             },
             {
@@ -664,6 +715,16 @@
               "control_type": "Pane",
               "name": "本地 AI 模型必须完成下载才可在注销后使用此功能。",
               "automation_id": "PsDownloadLightTeachingTip"
+            },
+            {
+              "control_type": "MenuBar",
+              "name": "系统",
+              "automation_id": "MenuBar"
+            },
+            {
+              "control_type": "MenuItem",
+              "name": "系统",
+              "automation_id": ""
             }
           ]
         }
@@ -697,6 +758,27 @@
         "step": "click_control(name=关闭)",
         "ok": true,
         "method": "uia"
+      },
+      {
+        "step": "cleanup",
+        "report": {
+          "attempts": 1,
+          "closed": [
+            {
+              "pid": 40300,
+              "title": "*appport-demo.txt - Notepad",
+              "attempt": 1,
+              "method": "wm_close"
+            }
+          ],
+          "forced": [
+            {
+              "pid": 40300,
+              "title": "*appport-demo.txt - Notepad"
+            }
+          ],
+          "remaining": 0
+        }
       }
     ]
   },
@@ -709,15 +791,15 @@
         "step": "list_windows",
         "ok": true,
         "window": {
-          "title": "powershell",
-          "pid": 23968,
+          "title": "管理员: powershell",
+          "pid": 28012,
           "class_name": "CASCADIA_HOSTING_WINDOW_CLASS",
           "control_type": "Window",
           "rect": {
-            "left": 23,
-            "top": 32,
-            "right": 1522,
-            "bottom": 802,
+            "left": 151,
+            "top": 160,
+            "right": 1650,
+            "bottom": 930,
             "width": 1499,
             "height": 770
           },
@@ -728,7 +810,7 @@
         "step": "inspect_window(max_depth=8)",
         "ok": true,
         "summary": {
-          "node_count": 43,
+          "node_count": 23,
           "control_types": [
             "Button",
             "Custom",
@@ -755,7 +837,7 @@
         }
       },
       {
-        "step": "set_text(mode=type, echo APPPORT_38528)",
+        "step": "set_text(mode=type, echo APPPORT_42404)",
         "ok": true,
         "method": "type",
         "focused": true,
@@ -767,6 +849,22 @@
         "source": "control",
         "value_tail": "                                    \r\nPS C:\\Users\\Administrator>                                                                                              \r\n",
         "verified": true
+      },
+      {
+        "step": "cleanup",
+        "report": {
+          "attempts": 1,
+          "closed": [
+            {
+              "pid": 28012,
+              "title": "管理员: powershell",
+              "attempt": 1,
+              "method": "wm_close"
+            }
+          ],
+          "forced": [],
+          "remaining": 0
+        }
       }
     ]
   }
