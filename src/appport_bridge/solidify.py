@@ -716,11 +716,17 @@ class AdapterRunner:
         scope["window"] = window
         try:
             for index, step in enumerate(tool["steps"]):
-                step_data = self._run_step(step, scope, window)
+                step_data, window, reresolved = self._run_step_retrying_window(
+                    step, scope, window
+                )
                 if step.get("as"):
                     scope[str(step["as"])] = step_data
                 self._check_expectation(step, step_data, index, scope)
                 record = {"index": index, "action": step["action"], "ok": True}
+                if reresolved:
+                    record["window_reresolved"] = True
+                    # 后续步骤里的 {{window.title}} 也要跟着换，否则占位符又带回旧标题
+                    scope["window"] = window
                 if isinstance(step_data, Mapping):
                     if step_data.get("method"):
                         record["method"] = step_data["method"]
@@ -753,6 +759,52 @@ class AdapterRunner:
                 "result": result_data,
             },
         }
+
+    def _run_step_retrying_window(
+        self, step: Mapping[str, Any], scope: Mapping[str, Any], window: dict
+    ) -> tuple[Any, dict, bool]:
+        """跑一步；窗口标题已被前面的动作改掉时，重新解析目标窗口再重试这一步。
+
+        有些软件把自己的状态写进窗口标题：Everything 是 ``<查询词> - Everything``、
+        记事本是 ``*未保存.txt - Notepad``、浏览器切页面也会变。``run`` 在开头解析
+        一次窗口是为了省掉每步一次枚举，但这一步之后标题就可能不再是原来那个，
+        后续步骤按旧标题 + 旧 pid 定位必然失配。
+
+        所以采用懒重解析：正常路径仍旧零额外成本，只有真的撞到 ``WINDOW_NOT_FOUND``
+        才按 adapter 的 target 重新解析一次并重试该步；重新解析也失败时，如果旧 pid
+        恰好只剩一个窗口，就按 pid 收敛（标题变了但进程没变，这是最常见的情形）。
+        重试仍失败才把原始错误抛出去——不掩盖真正的「窗口没了」。
+        """
+        try:
+            return self._run_step(step, scope, window), window, False
+        except (AdapterError, UiaError) as exc:
+            if _error_code(exc) != "WINDOW_NOT_FOUND":
+                raise
+            resolved = self._reresolve_window(window)
+            if resolved is None:
+                raise
+            return self._run_step(step, scope, resolved), resolved, True
+
+    def _reresolve_window(self, stale: Mapping[str, Any]) -> dict | None:
+        """按 target 重新解析；再不行就按旧 pid 收敛到该进程唯一的窗口。"""
+        try:
+            return self.resolve_window()
+        except AdapterError:
+            pass
+        stale_pid = stale.get("pid")
+        if stale_pid is None:
+            return None
+        try:
+            windows = self.client.list_windows()
+        except UiaError:
+            return None
+        same_pid = [item for item in windows if item.get("pid") == stale_pid]
+        if len(same_pid) != 1:
+            return None
+        rect = same_pid[0].get("rect") or {}
+        if not rect.get("width") and not rect.get("height"):
+            return None
+        return same_pid[0]
 
     def _run_step(self, step: Mapping[str, Any], scope: Mapping[str, Any], window: dict) -> Any:
         action = step["action"]
@@ -880,6 +932,11 @@ def foreground_window() -> dict | None:
 
 def _fail(code: str, message: str) -> dict:
     return {"ok": False, "error": {"code": code, "message": message}}
+
+
+def _error_code(exc: BaseException) -> str:
+    """取错误信封里会用的 code：AdapterError / UiaError 都带 ``code`` 属性。"""
+    return str(getattr(exc, "code", "") or "")
 
 
 def _normalise_args(tool: Mapping[str, Any], args: Mapping[str, Any]) -> dict[str, Any]:

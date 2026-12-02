@@ -19,6 +19,7 @@ from appport_bridge.solidify import (
     validate_adapter,
 )
 from appport_bridge.uia import UiaClient
+from conftest import FakeBackend, FakeWindowHandle
 
 MINIMAL = {
     "adapter": {
@@ -560,3 +561,157 @@ def test_replay_substitutes_max_rows_placeholder(client: UiaClient, fake_backend
     assert result["source"] == "rows"
     assert result["row_count"] == 2
     assert [row[0] for row in result["rows"]] == ["row0", "row1"]
+
+
+# -- 动作改变窗口标题后继续定位 ---------------------------------------------
+
+
+EVERYTHING_PID = 7777
+
+
+class _RenamingBackend(FakeBackend):
+    """Everything 风格：往搜索框写词，窗口标题随即变成 ``<词> - Everything``。
+
+    这类软件（一切把状态写进标题的：另存为、打开新文档、切页面）会踩中
+    「开头解析一次窗口、后续步骤用旧标题」的坑，所以单独做一个后端来复现。
+    """
+
+    def __init__(self, config, *, initial_title: str, renamed_title: str) -> None:
+        super().__init__(config)
+        self.title = initial_title
+        self.renamed_title = renamed_title
+
+    def list_windows(self):
+        from appport_bridge.uia import ControlNode, Rect
+
+        self.list_windows_calls += 1
+        return [
+            ControlNode(
+                control_type="Window",
+                name=self.title,
+                class_name="EVERYTHING",
+                rect=Rect(0, 0, 1000, 800),
+                handle=FakeWindowHandle("fake-everything", EVERYTHING_PID),
+            )
+        ]
+
+    def load_children(self, node, *, max_depth: int, max_children: int = 0) -> None:
+        from appport_bridge.uia import ControlNode, Rect
+
+        self.load_calls.append((node.name, max_depth, max_children))
+        if max_depth <= 0 or node.control_type != "Window":
+            return
+        search_box = ControlNode(
+            control_type="Edit",
+            name="",
+            automation_id="10007",
+            class_name="Edit",
+            rect=Rect(10, 10, 400, 40),
+            handle="fake-search",
+        )
+        rows = [
+            ControlNode(
+                control_type="ListItem",
+                name=f"hit{i}",
+                rect=Rect(0, 100 + i * 25, 1000, 125 + i * 25),
+                handle=f"hit-{i}",
+                children=[
+                    ControlNode(
+                        control_type="Text",
+                        name=f"hit{i}",
+                        rect=Rect(5, 100 + i * 25, 400, 125 + i * 25),
+                        handle=f"hit-cell-{i}",
+                    )
+                ],
+            )
+            for i in range(3)
+        ]
+        result_list = ControlNode(
+            control_type="List",
+            name="",
+            automation_id="10020",
+            class_name="SysListView32",
+            rect=Rect(0, 90, 1000, 780),
+            handle="fake-list",
+            children=rows,
+        )
+        node.children = [search_box, result_list]
+
+    def set_value(self, node, text: str) -> bool:
+        if getattr(node, "automation_id", None) == "10007":
+            self.values[str(node.handle)] = text
+            self.title = self.renamed_title.format(text=text)
+            return True
+        return super().set_value(node, text)
+
+
+def _renaming_adapter() -> dict:
+    data = _rows_adapter("{{limit}}")
+    data["adapter"]["target"] = {"window_title_contains": "Everything"}
+    data["tools"][0]["steps"] = [
+        {
+            "action": "set_text",
+            "locate": {"automation_id": "10007", "control_type": "Edit"},
+            "text": "{{query}}",
+        },
+        {
+            "action": "read_value",
+            "locate": {"automation_id": "10020", "control_type": "List"},
+            "max_rows": "{{limit}}",
+        },
+    ]
+    params = data["tools"][0]["params"]
+    params.insert(0, {"name": "query", "type": "str", "description": "搜索词", "required": True, "default": None})
+    return data
+
+
+def test_replay_relocates_window_when_a_step_renames_it(fake_config):
+    """第 1 步把标题从 "README.md - Everything" 改成 "appport - Everything"，第 2 步仍要能定位。"""
+    from appport_bridge.uia import UiaClient
+
+    backend = _RenamingBackend(
+        fake_config,
+        initial_title="README.md - Everything",
+        renamed_title="{text} - Everything",
+    )
+    client = UiaClient(fake_config, backend=backend)
+    runner = AdapterRunner(client, parse_adapter(_renaming_adapter()), sleep=lambda _s: None)
+
+    envelope = runner.run("write_note", {"query": "appport", "limit": 2})
+
+    assert envelope["ok"] is True, envelope
+    data = envelope["data"]
+    assert data["window"]["title"] == "appport - Everything"
+    assert data["steps"][0].get("window_reresolved") is None
+    assert data["steps"][1]["window_reresolved"] is True
+    assert data["result"]["row_count"] == 2
+    assert [row[0] for row in data["result"]["rows"]] == ["hit0", "hit1"]
+
+
+def test_replay_falls_back_to_pid_when_title_no_longer_matches(fake_config):
+    """标题改成连 target 都匹配不上的样子（如"无题 - Foo"）时，按旧 pid 收敛到该进程唯一的窗口。"""
+    from appport_bridge.uia import UiaClient
+
+    backend = _RenamingBackend(
+        fake_config,
+        initial_title="README.md - Everything",
+        renamed_title="无题 - Foo",
+    )
+    client = UiaClient(fake_config, backend=backend)
+    runner = AdapterRunner(client, parse_adapter(_renaming_adapter()), sleep=lambda _s: None)
+
+    envelope = runner.run("write_note", {"query": "appport", "limit": 1})
+
+    assert envelope["ok"] is True, envelope
+    assert envelope["data"]["window"]["title"] == "无题 - Foo"
+    assert envelope["data"]["result"]["row_count"] == 1
+
+
+def test_replay_reports_window_not_found_when_relocation_also_fails(client: UiaClient):
+    """重解析和 pid 收敛都救不回来时，仍然如实报 WINDOW_NOT_FOUND，不吞异常。"""
+    data = json.loads(json.dumps(MINIMAL))
+    data["adapter"]["target"] = {"window_title_contains": "不存在的窗口"}
+    runner = AdapterRunner(client, parse_adapter(data), sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "WINDOW_NOT_FOUND"

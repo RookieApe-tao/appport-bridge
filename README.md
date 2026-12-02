@@ -194,6 +194,8 @@ appport-bridge run search-files --adapter examples\adapters\everything-search.ya
 
 adapter 见 [`examples/adapters/everything-search.yaml`](examples/adapters/everything-search.yaml)，从探索到 MCP 调用每一步的真实输出见 [docs/everything-search.md](docs/everything-search.md)。
 
+这个例子还顺带暴露了一个通用问题：Everything 的窗口标题跟着搜索词走，第 1 步写完词标题就变了，第 2 步按旧标题定位会失配。固化的执行器因此采用**步级懒重解析**——正常路径不额外开销，撞到 `WINDOW_NOT_FOUND` 才按 target 重新解析该步（再不行按旧 pid 收敛），并在 `steps[]` 里标 `window_reresolved: true`。另存为、切标签页这类会改标题的软件同理，细节见 [docs/everything-search.md 第 10 节](docs/everything-search.md)。
+
 ### 5. 真机演示
 
 ```powershell

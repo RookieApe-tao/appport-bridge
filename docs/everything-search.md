@@ -254,6 +254,7 @@ CALL: {"ok": true, "data": {"adapter": "everything", "tool": "search_files",
 | `max_rows` 无法参数化 | 固化后永远返回录制时的行数 | `read_value` 的 `max_rows` 参与到参数化与占位符校验 |
 | 按行读值仍走 ValuePattern 兜底 | 拿到 rows 后还去枚举一次子树，`run` 第二步 8 s 超时 | rows 命中即返回，跳过兜底（`5f42024`） |
 | `tree.max_children` 默认过大 | 默认 200 时深度 8 遍历 3.8 s，回放整体 9.3 s | 默认降到 100，回放 4.8 s（`5f42024`） |
+| 动作改了标题后后续步骤失配 | 第 1 步写词后标题变成 `appport - Everything`，第 2 步按旧标题定位即 `WINDOW_NOT_FOUND`（`--pid` 从兜底改成硬约束后暴露） | 步级懒重解析：撞到 `WINDOW_NOT_FOUND` 才按 target 重解析该步，再按旧 pid 收敛；记录里带 `window_reresolved: true` |
 
 第 4 条值得单独说：`read_value` 原来的顺序是"先取 `value`，再看 `rows`"。
 
@@ -270,7 +271,7 @@ Everything 的 `SysListView32` 既没有 ValuePattern 也没有 TextPattern，`r
 - **定位遍历是每次动作重付的成本**。Everything 上一次深度 8 的 `load_children` 约 2 s（`max_children=100`，520 节点）。`search_files` 里有 2 次定位，所以整体 4–5 s。对一个"搜文件"工具可以接受，但对高频调用不合适；后续可考虑定位结果的短时缓存或按 `automation_id` 直接 `FindFirst` 走快路。
 - **`truncated: true` 是事实陈述，不是错误**。当目标控件恰好在被裁剪的第 101 个子节点之后时，会定位失败。这类软件的稳妥做法是把 `tree.max_children` 调大（代价是慢）或改用更精确的 `automation_id`。
 - **结果行数受 `max_rows` 与 `max_children` 双重约束**。`limit` 超过 100 时，行节点本身可能已被裁剪，返回的 `row_count` 会小于请求值。示例里 `limit` 默认 5，远低于上限。
-- **标题会变**。Everything 的窗口标题跟着搜索词走（`appport - Everything`、`README.md - Everything`），所以 adapter 用 `window_title_contains: Everything` 而不是精确标题；这也意味着同时开两个 Everything 窗口会 `WINDOW_AMBIGUOUS`。
+- **标题会变**。Everything 的窗口标题跟着搜索词走（`appport - Everything`、`README.md - Everything`），所以 adapter 用 `window_title_contains: Everything` 而不是精确标题；这也意味着同时开两个 Everything 窗口会 `WINDOW_AMBIGUOUS`。标题变化对回放是实打实的坑，见第 10 节。
 - **写进搜索框会真的改动用户界面**。这是"操作真实软件"的固有代价：`search_files` 会把 Everything 的当前搜索词和结果列表替换掉。只读场景请给独立实例或接受这个副作用。
 
 ## 9. 一个容易被误判成 adapter 坏了的场景：索引还没建好
@@ -290,3 +291,38 @@ Everything 刚启动（或刚换了 NTFS 卷、刚重建索引）时，**索引�
 
 这一点没有做代码特判：adapter 层无法可靠区分"索引未就绪"和"这个查询确实没有结果"，硬编码等待或重试反而会把"真的搜不到"变成"等一会儿还是搜不到，但慢了很多"。识别责任交给调用方。
 
+
+## 10. 动作把窗口标题改掉之后：步级懒重解析
+
+第 5 节的回放"换个查询词"看起来是件小事，其实是这个 adapter 最难的一步。
+
+`run` 只在**开头**解析一次窗口，拿到 `title` + `pid` 后，后面每一步都拿这对值去定位。Everything 的标题是 `<查询词> - Everything`：第 1 步把 `README.md` 写进搜索框的瞬间，标题就变成 `README.md - Everything`，第 2 步按开头那个 `Everything` 标题去找，自然找不到。
+
+在 `--pid` 还是"兜底"的旧语义下，标题失配后会退化成按 pid 找，恰好蒙对。把 `--pid` 改成硬约束之后（`ce91b69`），这条隐性退路没了，同一个 adapter 换词连跑立刻 `WINDOW_NOT_FOUND`——这就是 acceptance 复验抓到的回归。
+
+修法不是"每步都重新解析窗口"（那等于每步多付 1–2 s 枚举），而是**只有真的撞上才重解析**：
+
+```
+第 1 步 set_text                     → 正常执行，标题被改成 "appport - Everything"
+第 2 步 read_value 用旧标题定位       → WINDOW_NOT_FOUND
+      ├─ 按 adapter.target 重解析      → 命中 "appport - Everything"，重试第 2 步
+      └─ 重解析也没有                 → 旧 pid 恰好只剩一个窗口就按 pid 收敛
+      仍失败                              → 如实抛出 WINDOW_NOT_FOUND
+```
+
+重解析是一次性的、只发生在失败路径上，正常回放的成本不变；`steps[]` 里会多一个 `"window_reresolved": true`，让调用方看得见"这一步换了窗口解析"。
+
+真机连续三个不同查询词（同一个 Everything 实例，标题每步都在变）：
+
+```
+> run search-files --adapter examples\adapters\everything-search.yaml --arg query=README --arg limit=2
+  window = "README - Everything"     步骤 1 正常，步骤 2 无需重解析（刚启动那次）
+> run ... --arg query=appport --arg limit=2
+  window = "appport - Everything"    steps[1].window_reresolved = true   rows = 2
+> run ... --arg query=config --arg limit=2
+  window = "config - Everything"     steps[1].window_reresolved = true   rows = 2
+> run ... --arg query=一切 --arg limit=2
+  window = "一切 - Everything"       steps[1].window_reresolved = true   rows = 0（"一切"确实没有命中）
+```
+
+这一条对所有"动作会改标题"的软件都成立：记事本另存为后标题从 `无标题` 变成 `xxx.txt - Notepad`、浏览器切标签页、IDE 打开新文件。固化的 adapter 不能假设窗口标题在工具执行期间是常量。
