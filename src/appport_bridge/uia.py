@@ -132,6 +132,7 @@ class ControlNode:
     class_name: str = ""
     rect: Rect = EMPTY_RECT
     enabled: bool = True
+    is_password: bool = False
     handle: Any = None
     children: list["ControlNode"] = field(default_factory=list)
 
@@ -149,6 +150,9 @@ class ControlNode:
             "rect": self.rect.to_dict(),
             "enabled": self.enabled,
         }
+        if self.is_password:
+            # 只在是密码框时出现，避免给所有节点平白加一个字段
+            payload["is_password"] = True
         if max_depth is not None and depth >= max_depth:
             payload["truncated"] = bool(self.children)
             return payload
@@ -288,6 +292,19 @@ def _pywinauto_rect(control: Any) -> Rect:
         return EMPTY_RECT
 
 
+def _pywinauto_is_password(control: Any) -> bool:
+    """IUIAutomationElement::get_CurrentIsPassword，取不到就当不是密码框。"""
+    for getter in (
+        lambda: control.element_info.element.CurrentIsPassword,
+        lambda: control.is_password(),
+    ):
+        try:
+            return bool(getter())
+        except Exception:
+            continue
+    return False
+
+
 class PywinautoBackend:
     """Backend built on pywinauto's ``uia`` control wrappers."""
 
@@ -325,6 +342,7 @@ class PywinautoBackend:
             class_name=str(info.class_name or ""),
             rect=_pywinauto_rect(control),
             enabled=bool(control.is_enabled()),
+            is_password=_pywinauto_is_password(control),
             handle=control,
         )
 
@@ -502,6 +520,10 @@ class UiautomationBackend:
             enabled = bool(control.IsEnabled)
         except Exception:
             enabled = True
+        try:
+            is_password = bool(control.IsPassword)
+        except Exception:
+            is_password = False
         return ControlNode(
             control_type=str(control.ControlTypeName or ""),
             name=str(control.Name or ""),
@@ -509,6 +531,7 @@ class UiautomationBackend:
             class_name=str(control.ClassName or ""),
             rect=rect,
             enabled=enabled,
+            is_password=is_password,
             handle=control,
         )
 
@@ -764,6 +787,29 @@ class UiaClient:
                 continue
             yield item
 
+    def _children_of(self, node: ControlNode) -> list[ControlNode]:
+        """按 ``include_disabled`` 过滤后的直接子节点。"""
+        include = self.config.inspect.include_disabled
+        return [child for child in node.children if include or child.enabled]
+
+    def _match_by_path(
+        self, root: ControlNode, path: list[dict]
+    ) -> ControlNode | None:
+        """按父链逐步下降：每层用 control_type + 同类型序号选子节点。"""
+        node = root
+        for level in path:
+            control_type = str((level or {}).get("control_type") or "").lower()
+            position = int((level or {}).get("index") or 0)
+            children = [
+                child
+                for child in self._children_of(node)
+                if not control_type or child.control_type.lower() == control_type
+            ]
+            if position < 0 or position >= len(children):
+                return None
+            node = children[position]
+        return node
+
     def locate(
         self,
         root: ControlNode,
@@ -773,14 +819,19 @@ class UiaClient:
         control_type: str | None = None,
         class_name: str | None = None,
         index: int = 0,
+        path: list[dict] | None = None,
     ) -> tuple[ControlNode, str]:
-        """Locate a descendant by attribute priority order from config."""
+        """Locate a descendant, cascading through selector tiers.
+
+        档位顺序：automation_id → name(+control_type+class_name) → 父链 path → 全字段严格匹配。
+        返回的第二个值是**实际命中的档位**，调用方可以把它报告给用户/写进 adapter 回放结果。
+        """
         order = _ordered_priority(
             self.config.locate,
             name=name,
             automation_id=automation_id,
         )
-        if not any([name, automation_id, control_type, class_name]):
+        if not any([name, automation_id, control_type, class_name, path]):
             raise ControlNotFoundError("必须提供 name 或 automation_id 之一用于定位")
         candidates = list(self._visible(root))
         for field_name in order:
@@ -808,6 +859,12 @@ class UiaClient:
                         f"匹配到 {len(matched)} 个控件，index={index} 越界"
                     )
                 return matched[index], field_name
+
+        # 第三档：父链路径（name 档失配时的备选维度，例如标题随用户输入变化的控件）
+        if path:
+            resolved = self._match_by_path(root, path)
+            if resolved is not None:
+                return resolved, "path"
 
         strict = [
             n
@@ -890,6 +947,8 @@ class UiaClient:
                 class_name=node.class_name,
                 rect=node.rect,
                 enabled=node.enabled,
+                # 密码标记必须跟着快照走：录制器靠它决定"这份文本永远不落盘"
+                is_password=node.is_password,
             )
             if remaining <= 0:
                 return clone
@@ -918,9 +977,10 @@ class UiaClient:
         class_name: str | None,
         index: int,
         require: bool = True,
+        path: list[dict] | None = None,
     ) -> tuple[ControlNode, str]:
         """Locate a control; with no locator fall back to the window's text surface."""
-        if any([name, automation_id, control_type, class_name]):
+        if any([name, automation_id, control_type, class_name, path]):
             return self.locate(
                 root,
                 name=name,
@@ -928,6 +988,7 @@ class UiaClient:
                 control_type=control_type,
                 class_name=class_name,
                 index=index,
+                path=path,
             )
         target = self._call(lambda: self.backend.find_text_target(root))
         if target is None:
@@ -949,6 +1010,7 @@ class UiaClient:
         index: int = 0,
         pid: int | None = None,
         force_coordinates: bool = False,
+        path: list[dict] | None = None,
     ) -> dict:
         root = self._walk_window(window, pid=pid)
         node, located_by = self.locate(
@@ -958,6 +1020,7 @@ class UiaClient:
             control_type=control_type,
             class_name=class_name,
             index=index,
+            path=path,
         )
         rect = node.rect
         result: dict[str, Any] = {
@@ -966,6 +1029,7 @@ class UiaClient:
                 "name": node.name,
                 "automation_id": node.automation_id,
                 "control_type": node.control_type,
+                "class_name": node.class_name,
                 "rect": rect.to_dict(),
             },
             "located_by": located_by,
@@ -991,6 +1055,36 @@ class UiaClient:
         result["humanize"] = humanize_info
         return result
 
+    def click_point(
+        self,
+        window: str,
+        x: int,
+        y: int,
+        *,
+        pid: int | None = None,
+    ) -> dict:
+        """在窗口内的绝对屏幕坐标上点击（录制器固化出的坐标回放用）。
+
+        坐标来自录制时的控件矩形中心；应用改版、DPI 变化或窗口尺寸变化都会
+        让点击落到错误的位置，因此这是一条「脆弱但能用」的兜底路径。
+        """
+        root = self._walk_window(window, pid=pid)
+        try:
+            self._call(lambda: self.backend.force_foreground(root))
+            settle = self.config.humanize.focus_settle_ms
+            if settle > 0:
+                time.sleep(settle / 1000.0)
+        except Exception:  # noqa: BLE001 - 置前失败仍尝试点击
+            pass
+        humanize_info = self.humanize.click(x, y, mover=self.humanize.mover)
+        self.humanize.sleep_post_click()
+        return {
+            "window": root.name,
+            "point": {"x": int(x), "y": int(y)},
+            "method": "coordinates",
+            "humanize": humanize_info,
+        }
+
     def set_text(
         self,
         window: str,
@@ -1003,6 +1097,7 @@ class UiaClient:
         index: int = 0,
         pid: int | None = None,
         mode: str = "auto",
+        path: list[dict] | None = None,
     ) -> dict:
         root = self._walk_window(window, pid=pid)
         node, located_by = self._resolve_target(
@@ -1012,6 +1107,7 @@ class UiaClient:
             control_type=control_type,
             class_name=class_name,
             index=index,
+            path=path,
         )
         result: dict[str, Any] = {
             "window": root.name,
@@ -1019,6 +1115,7 @@ class UiaClient:
                 "name": node.name,
                 "automation_id": node.automation_id,
                 "control_type": node.control_type,
+                "class_name": node.class_name,
             },
             "located_by": located_by,
         }
@@ -1076,6 +1173,7 @@ class UiaClient:
         index: int = 0,
         pid: int | None = None,
         snapshot: bool = False,
+        path: list[dict] | None = None,
     ) -> dict:
         root = self._walk_window(window, pid=pid)
         if snapshot:
@@ -1092,6 +1190,7 @@ class UiaClient:
             class_name=class_name,
             index=index,
             require=False,
+            path=path,
         )
         value = self._call(lambda: self.backend.read_value(node))
         if value is None:
@@ -1111,6 +1210,7 @@ class UiaClient:
                 "name": node.name,
                 "automation_id": node.automation_id,
                 "control_type": node.control_type,
+                "class_name": node.class_name,
             },
             "value": value,
         }
@@ -1126,6 +1226,7 @@ class UiaClient:
         class_name: str | None = None,
         index: int = 0,
         pid: int | None = None,
+        path: list[dict] | None = None,
     ) -> dict:
         """Type literal text into a window/control without key-chord parsing.
 
@@ -1144,6 +1245,7 @@ class UiaClient:
             class_name=class_name,
             index=index,
             require=False,
+            path=path,
         )
         self._call(lambda: self.backend.force_foreground(root))
         settle = self.config.humanize.focus_settle_ms
@@ -1167,6 +1269,7 @@ class UiaClient:
                 "name": node.name,
                 "automation_id": node.automation_id,
                 "control_type": node.control_type,
+                "class_name": node.class_name,
             }
         return result
 
@@ -1182,6 +1285,7 @@ class UiaClient:
         class_name: str | None = None,
         index: int = 0,
         pid: int | None = None,
+        path: list[dict] | None = None,
     ) -> dict:
         """Send a key chord (``ctrl+s``, ``enter``) to a window or control.
 
@@ -1198,6 +1302,7 @@ class UiaClient:
             class_name=class_name,
             index=index,
             require=False,
+            path=path,
         )
         self._call(lambda: self.backend.force_foreground(root))
         settle = self.config.humanize.focus_settle_ms
@@ -1222,6 +1327,7 @@ class UiaClient:
                 "name": node.name,
                 "automation_id": node.automation_id,
                 "control_type": node.control_type,
+                "class_name": node.class_name,
             }
         return result
 
