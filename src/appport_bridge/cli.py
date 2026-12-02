@@ -23,11 +23,23 @@ from __future__ import annotations
 
 import json
 from importlib import metadata
+from pathlib import Path
 from typing import Any, List, Optional
 
 import typer
 
 from .config import Config, ConfigError, load_config
+from .recorder import (
+    Session,
+    SessionError,
+    build_adapter_draft,
+    default_session_path,
+    dump_adapter_yaml,
+    load_or_create_session,
+    record_executed_step,
+    resolve_window_meta,
+    run_interactive,
+)
 from .solidify import (
     AdapterError,
     AdapterRunner,
@@ -85,6 +97,21 @@ def _emit(envelope: dict[str, Any]) -> None:
     raise typer.Exit(code=0 if envelope.get("ok") else 1)
 
 
+def _resolve_session_path(raw: str | None, *, window: str | None = None) -> Path:
+    """``--record notepad`` 这类不带目录的短名落到 ``%LOCALAPPDATA%\\AppPort\\sessions``。
+
+    带目录的路径原样使用，方便用户显式放到仓库里做示例。默认目录不进 git，
+    避免录制产物（含键入文本）被误提交。
+    """
+    if raw:
+        candidate = Path(raw).expanduser()
+        if candidate.parent == Path(".") and candidate.name:
+            return default_session_path(candidate.name)
+        return candidate
+    stem = "".join(ch for ch in (window or "session") if ch.isalnum() or ch in "-_") or "session"
+    return default_session_path(stem)
+
+
 def _make_command(definition: dict):
     """Create a typer-compatible function whose signature is the ToolDefinition.
 
@@ -112,9 +139,18 @@ def _make_command(definition: dict):
     annotations["return"] = None
 
     body_args = ", ".join(f"{p['name']!r}: {p['name']}" for p in params)
+    record_slot = "_opt_record"
+    namespace[record_slot] = typer.Option(
+        None,
+        "--record",
+        help="把本次调用追加进录制 session 文件（与 record 子命令同一格式）",
+        show_default=False,
+    )
+    signature_parts.append(f"record: Optional[str] = {record_slot}")
+    annotations["record"] = Optional[str]
     source = (
         f"def {tool_name}({', '.join(signature_parts)}):\n"
-        f"    _dispatch({tool_name!r}, {{{body_args}}})\n"
+        f"    _dispatch({tool_name!r}, {{{body_args}}}, record)\n"
     )
     namespace["_dispatch"] = _dispatch_command
     exec(compile(source, f"<cli:{tool_name}>", "exec"), namespace)  # noqa: S102
@@ -129,14 +165,52 @@ def _make_command(definition: dict):
     return command
 
 
-def _dispatch_command(name: str, args: dict[str, Any]) -> None:
+def _dispatch_command(
+    name: str, args: dict[str, Any], record: Optional[str] = None
+) -> None:
     arguments = {key: value for key, value in args.items() if value is not None}
     try:
         config = _load_config()
     except ConfigError as exc:
         _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
         return
-    _emit(run_tool(name, arguments, config=config))
+    if not record:
+        _emit(run_tool(name, arguments, config=config))
+        return
+
+    # --record：原语照常执行，成功后把这一次调用旁路写进 session
+    client = UiaClient(config)
+    envelope = run_tool(name, arguments, client=client)
+    if envelope.get("ok"):
+        try:
+            session = load_or_create_session(
+                _resolve_session_path(record, window=str(arguments.get("window") or "")),
+                window=resolve_window_meta(
+                    client, str(arguments.get("window") or ""), arguments.get("pid")
+                ),
+            )
+            step = record_executed_step(
+                client, session, name, arguments, envelope.get("data"), max_depth=8
+            )
+            session.save()
+            _STATE["recorded"] = {
+                "session": str(session.path),
+                "step": step["index"],
+                "action": step["action"],
+            }
+            envelope.setdefault("data", {})
+            if isinstance(envelope["data"], dict):
+                envelope["data"]["recorded"] = _STATE["recorded"]
+        except (SessionError, UiaError, OSError, ValueError) as exc:
+            code = getattr(exc, "code", "RECORD_FAILED")
+            envelope = {
+                "ok": False,
+                "error": {
+                    "code": code,
+                    "message": f"动作已成功但录制失败: {exc}",
+                },
+            }
+    _emit(envelope)
 
 
 def _version_callback(value: bool) -> None:
@@ -268,6 +342,155 @@ def _run(
         },
     )
     _emit(runner.run(tool_name, arguments))
+
+
+@app.command("record")
+def _record(
+    session_path: str = typer.Argument(
+        "",
+        help="session JSON 输出路径；只给短名（如 notepad.json）时写到 "
+        "%LOCALAPPDATA%\\AppPort\\sessions\\，避免录制产物进仓库",
+    ),
+    window: str = typer.Option(
+        ..., "--window", "-w", help="要录制的窗口标题（子串匹配，与 inspect-window 一致）"
+    ),
+    pid: Optional[int] = typer.Option(
+        None, "--pid", help="目标进程 pid，窗口不唯一时用它锁定"
+    ),
+    max_depth: int = typer.Option(
+        8, "--max-depth", help="快照选择器时遍历控件树的深度上限"
+    ),
+) -> None:
+    """交互式录制：逐条输入 click/set-text/read-value/press-key/type-text 等命令。"""
+    try:
+        config = _load_config()
+    except ConfigError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+
+    client = UiaClient(config)
+    try:
+        session = Session.create(
+            _resolve_session_path(session_path, window=window),
+            window=resolve_window_meta(client, window, pid),
+        )
+    except (SessionError, UiaError) as exc:
+        code = getattr(exc, "code", "SESSION_INVALID")
+        _emit({"ok": False, "error": {"code": code, "message": str(exc)}})
+        return
+
+    try:
+        envelope = run_interactive(
+            client, session, window=window, pid=pid, max_depth=max_depth
+        )
+    except (SessionError, UiaError) as exc:
+        code = getattr(exc, "code", "SESSION_INVALID")
+        _emit({"ok": False, "error": {"code": code, "message": str(exc)}})
+        return
+    _emit(envelope)
+
+
+@app.command("solidify")
+def _solidify(
+    source: str = typer.Option(
+        ..., "--from", help="录制好的 session JSON 路径"
+    ),
+    out: str = typer.Option(..., "--out", "-o", help="生成的 adapter YAML 路径"),
+    tool: str = typer.Option(..., "--tool", help="固化成哪个语义工具名（snake_case）"),
+    parametrize: List[str] = typer.Option(
+        [],
+        "--parametrize",
+        help="把第 N 步的值换成占位符，形式 N=参数名（N 从 1 开始），可重复",
+    ),
+    adapter_name: Optional[str] = typer.Option(
+        None, "--name", help="adapter 名称，默认由工具名推导"
+    ),
+    description: Optional[str] = typer.Option(
+        None, "--description", help="工具描述（给 LLM 看）"
+    ),
+    window_class: Optional[str] = typer.Option(
+        None, "--window-class", help="覆盖 target.window_class（默认取录制时的窗口类名）"
+    ),
+    window_title_contains: Optional[str] = typer.Option(
+        None,
+        "--window-title-contains",
+        help="覆盖 target.window_title_contains（默认取录制时的窗口标题）",
+    ),
+    redact_defaults: bool = typer.Option(
+        False,
+        "--redact-defaults",
+        help="把参数默认值置空，并抹掉未参数化的文本值（分享 adapter 前建议打开）",
+    ),
+) -> None:
+    """把 session 固化成 adapter YAML 草稿（产物可直接 validate / run）。"""
+    try:
+        mapping = _parse_parametrize(parametrize)
+    except ValueError as exc:
+        _emit({"ok": False, "error": {"code": "INVALID_ARGUMENT", "message": str(exc)}})
+        return
+
+    try:
+        session = Session.load(source)
+        doc, warnings = build_adapter_draft(
+            session,
+            tool=tool.replace("-", "_"),
+            adapter_name=adapter_name,
+            description=description,
+            parametrize=mapping,
+            window_class=window_class,
+            window_title_contains=window_title_contains,
+            redact_defaults=redact_defaults,
+        )
+    except SessionError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+
+    text = dump_adapter_yaml(doc)
+    target = Path(out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+    # 产物必须直接过 validate：先写盘再校验，避免"看着对其实不行"
+    try:
+        adapters = load_adapters([str(target)])
+        report = validate_adapter(adapters)
+    except AdapterError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+    if not report.get("ok"):
+        _emit(report)
+        return
+    _emit(
+        {
+            "ok": True,
+            "data": {
+                "adapter": str(target),
+                "tool": doc["tools"][0]["name"],
+                "steps": len(doc["tools"][0]["steps"]),
+                "warnings": warnings,
+                "validate": report["data"]["adapters"][0]["tools"][0],
+            },
+        }
+    )
+
+
+def _parse_parametrize(pairs: List[str]) -> dict[int, str]:
+    mapping: dict[int, str] = {}
+    for pair in pairs:
+        if "=" not in pair:
+            raise ValueError(f"--parametrize 需要 N=参数名 形式，收到 {pair!r}")
+        left, _, name = pair.partition("=")
+        try:
+            index = int(left.strip())
+        except ValueError as exc:
+            raise ValueError(f"--parametrize 的 N 必须是整数: {pair!r}") from exc
+        if index < 1:
+            raise ValueError(f"--parametrize 的 N 从 1 开始: {pair!r}")
+        cleaned = name.strip()
+        if not cleaned:
+            raise ValueError(f"--parametrize 缺少参数名: {pair!r}")
+        mapping[index - 1] = cleaned
+    return mapping
 
 
 def _parse_args(pairs: List[str]) -> dict[str, Any]:

@@ -142,3 +142,7 @@ cython_debug/
 # OS files
 Thumbs.db
 .DS_Store
+
+# AppPort Bridge 录制产物（session 含用户键入文本，不进仓库）
+sessions/
+*.session.json
