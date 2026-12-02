@@ -137,7 +137,7 @@ steps:
 没被参数化的 `set_text` / `type_text` 值会**写死**进 YAML，固化时以告警列出来：
 
 ```
-warnings: ["以下值未被参数化，会写死进 adapter: 第 1 步 set_text: '你的数据'"]
+warnings: ["以下值未被参数化，会写死进 adapter（需要可变请用 --parametrize N=参数名）: 第 1 步 set_text: '你的数据'"]
 ```
 
 分享 adapter 前加 `--redact-defaults`：它把这些值抹空（改成空字符串），并把所有参数 `default` 置成 `null`。
@@ -159,11 +159,22 @@ warnings: ["以下值未被参数化，会写死进 adapter: 第 1 步 set_text:
 
 ## 隐私
 
-录制产物里天然有你的数据（键入的文本、文件路径、窗口标题），所以：
+录制产物里天然有你的数据（键入的文本、文件路径、窗口标题），所以下面这条边界要先记牢：
 
-- **session 不进仓库**。默认写 `%LOCALAPPDATA%\AppPort\sessions\`，`.gitignore` 里已有 `sessions/` 与 `*.session.json`。要换位置用 `APPPORT_SESSION_DIR` 环境变量，或 `--record <完整路径>`。
+> **session JSON 是本地工作产物，不是可分享物。**
+> 它按设计保留键入明文（方便你回看与调试），默认落 `%LOCALAPPDATA%\AppPort\sessions\`，不进 git。
+> **不要分享 session**——需要给别人用的东西是 **adapter YAML**，而 adapter 要先经过
+> `--parametrize`（把值抽成参数）与 `--redact-defaults`（把剩下的默认值抹空）处理。
+>
+> 一句话：**session 自己留着，adapter 才是拿来交换的。**
+
+具体措施：
+
+- **session 不进仓库、不进项目目录**。默认写 `%LOCALAPPDATA%\AppPort\sessions\`（不是仓库里的 `sessions/`），`.gitignore` 里同样有 `sessions/` 与 `*.session.json` 兜底。要换位置用 `APPPORT_SESSION_DIR` 环境变量，或 `--record <完整路径>`。
+- **不做加密存储**。session 是排障用的中间产物，加密只会让「看一眼为什么回放失败」变难；靠「改默认目录 + 不进 git + 用完删」来控制暴露面，而不是靠密码学。
 - **密码框不落盘**。`IsPassword=True` 的控件（`IUIAutomationElement::get_CurrentIsPassword`）不记录键入内容：session 里 `text` 为空、`selector.secret` 为 `true`、`result` 里的值被替换成 `<secret>`；固化时自动参数化成 `{{secret_1}}` 这样的占位参数。
-- **分享前 `--redact-defaults`**。它抹掉未参数化的文本值，并把参数默认值置空。
+- **分享 adapter 前 `--redact-defaults`**。它抹掉未参数化的文本值，并把参数默认值置空；配合 `--parametrize` 一起用，产物里就不再有具体数据。
+- **用完可删**。session 只是一次录制的工作稿，固化出 adapter 之后可以直接删除，`rm` 掉不影响已生成的 adapter。
 
 ## 已知限制
 

@@ -130,6 +130,17 @@ appport-bridge click-control --window 记事本 --name 保存
 appport-bridge run write-note --adapter adapters\notepad.yaml --pid 12345 --arg "text=hi"
 ```
 
+点不动的时候先诊断一次——它把「控件树有多大」和「是不是 UWP 被挂起了」一起报出来：
+
+```powershell
+appport-bridge diagnose --window 计算器
+# {"ok": true, "data": {"window": "计算器", "pid": 4242, "backend": "pywinauto",
+#  "node_count": 51, "plm_suspected": false, "suspended": []}}
+```
+
+`node_count` 只有个位数、`plm_suspected=true` 时，说明应用被 PLM 挂起、内容树没挂载，
+先手动把窗口点到前台等界面画出来再重试，而不是去改 `locate`。
+
 ### 4. 录制 → 固化 → 回放
 
 不想手写 YAML 时，把一次真实操作录下来，再把 session 固化成 adapter 草稿。
@@ -160,7 +171,11 @@ appport-bridge record notepad-demo --window "记事本"
 
 几点约定：
 
-- **session 不进仓库**。文件里有你键入的文本，默认写 `%LOCALAPPDATA%\AppPort\sessions\`（`sessions/` 已在 `.gitignore`），可用 `APPPORT_SESSION_DIR` 或 `--record <路径>` 覆盖。
+> **分享的边界**：session JSON 是**本地工作产物**，按设计保留键入明文（方便回看与排障），默认落 `%LOCALAPPDATA%`，不进 git。
+> **不要分享 session**。可交换的是 **adapter YAML**，而它要先用 `--parametrize` 把值抽成参数、再用 `--redact-defaults` 抹掉剩余默认值。一句话：session 自己留着，adapter 才是拿来交换的。
+
+- **session 不进仓库、不进项目目录**。文件里有你键入的文本，默认写 `%LOCALAPPDATA%\AppPort\sessions\`（`sessions/` 已在 `.gitignore` 兜底），可用 `APPPORT_SESSION_DIR` 或 `--record <路径>` 覆盖。固化出 adapter 后 session 可以直接删。
+- **不做加密存储**。session 是排障用的中间稿，加密只会让"为什么回放失败"更难查；靠改默认目录 + 不进 git + 用完删来控制暴露面。
 - **密码框不落盘**。`IsPassword=True` 的控件不记录键入内容，固化成 `{{secret_N}}` 参数，结果字段里的值也会被替换成 `<secret>`。
 - **导出的 adapter 可能写死了你的数据**。未参与 `--parametrize` 的文本值会被列出来警告；分享前加 `--redact-defaults`，它会把这些值连同参数默认值一起抹掉。
 

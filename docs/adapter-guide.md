@@ -175,6 +175,18 @@ steps:
    每一步的 `steps[].ok` 会告诉你卡在哪。
 6. 最后用 `appport-bridge-mcp --adapter adapters\your.yaml` 接进 MCP 客户端。
 
+点不到控件、报 `CONTROL_NOT_FOUND` 时，先跑一次诊断再怀疑 `locate`：
+
+```powershell
+appport-bridge diagnose --window "计算器"
+# {"ok": true, "data": {"window": "计算器", "pid": 4242, "node_count": 51,
+#   "plm_suspected": false, "suspended": []}}
+```
+
+`node_count` 正常有几十个节点；只有个位数（连同 `plm_suspected=true`）意味着
+UWP 应用被 PLM 挂起、内容树根本没挂载，此时无论 `locate` 怎么写都点不到——
+先把窗口点到前台等界面画出来，再重试。
+
 ## 8. 一个完整的例子（计算器）
 
 ```yaml
