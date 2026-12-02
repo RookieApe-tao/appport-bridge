@@ -130,6 +130,10 @@ appport-bridge click-control --window 记事本 --name 保存
 appport-bridge run write-note --adapter adapters\notepad.yaml --pid 12345 --arg "text=hi"
 ```
 
+`--pid` 是**硬约束**而不是兜底：给定时只会在这个进程的窗口里找。同时给 `--window` 与 `--pid` 时两者都必须匹配；只给 `--pid` 而该进程有多个窗口时会返回 `WINDOW_AMBIGUOUS` 让你补标题，而不会挑一个继续——挑错窗口就是操作别人的软件。
+
+`diagnose` 同理：`diagnose --pid 12345` 只诊断该进程的窗口；`--pid` 指向不存在的进程时直接报 `WINDOW_NOT_FOUND`，不会退回前台窗口。
+
 点不动的时候先诊断一次——它把「控件树有多大」和「是不是 UWP 被挂起了」一起报出来：
 
 ```powershell

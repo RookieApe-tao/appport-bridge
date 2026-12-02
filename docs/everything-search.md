@@ -272,3 +272,21 @@ Everything 的 `SysListView32` 既没有 ValuePattern 也没有 TextPattern，`r
 - **结果行数受 `max_rows` 与 `max_children` 双重约束**。`limit` 超过 100 时，行节点本身可能已被裁剪，返回的 `row_count` 会小于请求值。示例里 `limit` 默认 5，远低于上限。
 - **标题会变**。Everything 的窗口标题跟着搜索词走（`appport - Everything`、`README.md - Everything`），所以 adapter 用 `window_title_contains: Everything` 而不是精确标题；这也意味着同时开两个 Everything 窗口会 `WINDOW_AMBIGUOUS`。
 - **写进搜索框会真的改动用户界面**。这是"操作真实软件"的固有代价：`search_files` 会把 Everything 的当前搜索词和结果列表替换掉。只读场景请给独立实例或接受这个副作用。
+
+## 9. 一个容易被误判成 adapter 坏了的场景：索引还没建好
+
+Everything 刚启动（或刚换了 NTFS 卷、刚重建索引）时，**索引库是空的或只建了一半**。这段时间里：
+
+- 窗口正常、控件树正常、`set_text` 正常，`run` 会返回 `ok: true`；
+- 但 `read_value` 读回来的行数就是 0，`row_count: 0`、`rows: []`。
+
+也就是说，**`ok: true` + `row_count: 0` 不等价于 adapter 有 bug**。在这台机器上冷启动 Everything 后重建索引大约要 **25–40 秒**（取决于盘上文件数，本次实测约 9335 个 README 命中项时索引已经就绪，重建期间会明显更久）。
+
+排查顺序建议：
+
+1. 先看 Everything 自己的状态栏是不是显示"索引中/正在建立索引"；
+2. 等 30 秒左右再重跑一次同样的 `run` 命令；
+3. 用一个确定存在的词（如 `C:\Windows` 下的 `notepad.exe`）手动在 Everything 里搜一次做对照——手动能搜到而 `run` 搜不到，才说明是 adapter 的问题。
+
+这一点没有做代码特判：adapter 层无法可靠区分"索引未就绪"和"这个查询确实没有结果"，硬编码等待或重试反而会把"真的搜不到"变成"等一会儿还是搜不到，但慢了很多"。识别责任交给调用方。
+
