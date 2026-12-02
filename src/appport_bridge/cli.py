@@ -29,7 +29,7 @@ from typing import Any, List, Optional
 import typer
 
 from .config import Config, ConfigError, load_config
-from .diagnostics import plm_diagnosis
+from .diagnostics import plm_diagnosis, related_window_pids
 from .recorder import (
     Session,
     SessionError,
@@ -279,7 +279,9 @@ def _run(
         help="工具参数，形式 name=value，整数/布尔会自动转换，可重复",
     ),
     pid: Optional[int] = typer.Option(
-        None, "--pid", help="目标进程 pid，窗口不唯一时用它锁定（覆盖 adapter.target）"
+        None,
+        "--pid",
+        help="目标进程 pid；作为硬约束与 --window-title 一起筛选（覆盖 adapter.target.pid），两者都须匹配",
     ),
     window_title: Optional[str] = typer.Option(
         None,
@@ -357,7 +359,9 @@ def _record(
         ..., "--window", "-w", help="要录制的窗口标题（子串匹配，与 inspect-window 一致）"
     ),
     pid: Optional[int] = typer.Option(
-        None, "--pid", help="目标进程 pid，窗口不唯一时用它锁定"
+        None,
+        "--pid",
+        help="目标进程 pid；与 --window 同时给出时两者都必须匹配，只给 --pid 时在该进程的窗口里选",
     ),
     max_depth: int = typer.Option(
         8, "--max-depth", help="快照选择器时遍历控件树的深度上限"
@@ -401,7 +405,9 @@ def _diagnose(
         help="要诊断的窗口标题（子串匹配）；不给则诊断当前前台窗口",
     ),
     pid: Optional[int] = typer.Option(
-        None, "--pid", help="目标进程 pid，窗口不唯一时用它锁定"
+        None,
+        "--pid",
+        help="目标进程 pid；与 --window 同时给出时两者都必须匹配，只给 --pid 时在该进程的窗口里选（多个则报错要求加 --window）",
     ),
     max_depth: int = typer.Option(
         6, "--max-depth", help="inspect 时展开的控件树深度（1-12）"
@@ -421,21 +427,36 @@ def _diagnose(
         return
 
     client = UiaClient(config)
+    all_windows: list[dict] = []
     try:
         if window:
             report = client.inspect_window(window, pid=pid, max_depth=max_depth)
             target = report["window"]
             resolved_pid = pid
+            # 顺带留一份窗口清单：UWP 的宿主窗口与内容窗口标题相同、pid 不同，
+            # 判断"是不是被挂起"时两个 pid 都得参与匹配（见 related_window_pids）。
+            all_windows = client.list_windows()
             if resolved_pid is None:
                 # 诊断要判断"窗口自己的进程是否被挂起"，pid 得先补上。
+                # 与 _find_window_once 保持一致：先找标题完全相等的，再退回子串。
                 lowered = window.lower()
-                for item in client.list_windows():
-                    if lowered in str(item.get("title") or "").lower():
-                        resolved_pid = item.get("pid")
-                        break
+                candidates = [
+                    item
+                    for item in all_windows
+                    if lowered in str(item.get("title") or "").lower()
+                ]
+                exact = [
+                    item
+                    for item in candidates
+                    if str(item.get("title") or "") == window
+                ]
+                chosen = (exact or candidates or [None])[0]
+                if chosen is not None:
+                    resolved_pid = chosen.get("pid")
             meta = {"window": report["window"].get("name"), "pid": resolved_pid}
         else:
             windows = client.list_windows()
+            all_windows = windows
             if not windows:
                 _emit(
                     {
@@ -447,24 +468,61 @@ def _diagnose(
                     }
                 )
                 return
-            fore = foreground_window()
-            target = None
-            if fore:
-                for item in windows:
-                    if item["pid"] == fore["pid"] and item["title"] == fore["title"]:
-                        target = item
-                        break
-            if target is None:
-                _emit(
-                    {
-                        "ok": False,
-                        "error": {
-                            "code": "WINDOW_NOT_FOUND",
-                            "message": "没指定 --window，且前台窗口不在可枚举的顶层窗口里；请用 --window 指定",
-                        },
-                    }
-                )
-                return
+            if pid is not None:
+                # 只给 --pid：在该进程的窗口里选；多个窗口必须让调用方消歧，
+                # 不能悄悄退到前台窗口——那会把诊断指向另一个进程。
+                scoped = [item for item in windows if item.get("pid") == pid]
+                if not scoped:
+                    titles = ", ".join(
+                        repr(item.get("title")) for item in windows[:8]
+                    )
+                    _emit(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "WINDOW_NOT_FOUND",
+                                "message": f"未找到 pid={pid} 的窗口；当前可用窗口: {titles}",
+                            },
+                        }
+                    )
+                    return
+                if len(scoped) > 1:
+                    titles = ", ".join(
+                        repr(item.get("title")) for item in scoped[:8]
+                    )
+                    _emit(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "WINDOW_AMBIGUOUS",
+                                "message": (
+                                    f"pid={pid} 匹配到 {len(scoped)} 个窗口"
+                                    f"（{titles}），请同时用 --window 指定标题"
+                                ),
+                            },
+                        }
+                    )
+                    return
+                target = scoped[0]
+            else:
+                fore = foreground_window()
+                target = None
+                if fore:
+                    for item in windows:
+                        if item["pid"] == fore["pid"] and item["title"] == fore["title"]:
+                            target = item
+                            break
+                if target is None:
+                    _emit(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "WINDOW_NOT_FOUND",
+                                "message": "没指定 --window 或 --pid，且前台窗口不在可枚举的顶层窗口里；请用 --window 指定",
+                            },
+                        }
+                    )
+                    return
             report = client.inspect_window(
                 target["title"], pid=target["pid"], max_depth=max_depth
             )
@@ -483,7 +541,11 @@ def _diagnose(
 
     tree = report["window"]
     diagnosis = plm_diagnosis(
-        {"pid": meta["pid"], "title": meta["window"] or ""}, tree
+        {"pid": meta["pid"], "title": meta["window"] or ""},
+        tree,
+        related_pids=related_window_pids(
+            all_windows, title=meta["window"] or "", pid=meta["pid"]
+        ),
     )
     _emit(
         {

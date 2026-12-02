@@ -178,11 +178,38 @@ def plm_hint(
     )
 
 
+def related_window_pids(
+    windows: Iterable[Mapping[str, Any]], *, title: str, pid: int | None
+) -> list[int]:
+    """同一窗口在枚举里出现的其它 pid（UWP 的宿主窗口与内容窗口）。
+
+    ``list_windows`` 对 UWP 应用通常会报出两条记录：一条 pid 是
+    ``ApplicationFrameHost.exe``（外壳），另一条是真实应用进程（标题相同）。
+    诊断「是不是被挂起」时两条都得看——外壳进程永远不会被 PLM 挂起。
+    """
+    wanted = (title or "").strip().casefold()
+    if not wanted:
+        return []
+    result: list[int] = []
+    for item in windows:
+        item_title = str(item.get("title") or "").strip().casefold()
+        if item_title != wanted:
+            continue
+        item_pid = item.get("pid")
+        if item_pid is None or (pid is not None and int(item_pid) == int(pid)):
+            continue
+        value = int(item_pid)
+        if value not in result:
+            result.append(value)
+    return result
+
+
 def plm_diagnosis(
     window: Mapping[str, Any],
     tree: Mapping[str, Any] | None,
     *,
     known_names: Iterable[str] | None = None,
+    related_pids: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """控件树异常小的时候，查一下是不是 UWP 应用被 PLM 挂起了。
 
@@ -191,6 +218,11 @@ def plm_diagnosis(
 
     优先看窗口自己的进程 —— 它挂着就是直接证据；没有的话再退到"系统里有没有
     别的打包应用挂着"，那只是旁证，``known_names`` 用来把旁证收敛到相关进程。
+
+    UWP 应用尤其容易对不上：顶层窗口常常挂在 ``ApplicationFrameHost.exe`` 下，
+    真正被挂起的是内容进程（如 ``CalculatorApp.exe``）。``related_pids`` 用来传
+    "同一个窗口在枚举里出现的其它 pid"（UWP 会同时报宿主窗口与内容窗口），这样
+    不必做跨进程的句柄解析也能把真实应用进程纳入匹配。
 
     诊断本身失败（WMI 不可用、权限不足）时返回 ``plm_suspected=False``，
     绝不把诊断异常抛给调用方。
@@ -203,7 +235,13 @@ def plm_diagnosis(
     except Exception:  # noqa: BLE001 - 诊断不能影响主流程
         return {"plm_suspected": False, "node_count": nodes, "suspended": []}
     pid = window.get("pid")
-    own = [item for item in suspended if pid and item["pid"] == pid]
+    pids = {int(pid)} if pid else set()
+    for extra in related_pids or ():
+        try:
+            pids.add(int(extra))
+        except (TypeError, ValueError):
+            continue
+    own = [item for item in suspended if item["pid"] in pids]
     if own:
         suspended = own
     elif known_names:

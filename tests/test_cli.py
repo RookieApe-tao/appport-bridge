@@ -162,7 +162,7 @@ class _FakeDiagnoseClient:
     def list_windows(self):
         return list(self.windows)
 
-    def inspect_window(self, window, *, pid=None, max_depth=None):
+    def inspect_window(self, window, *, pid=None, max_depth=None, include_disabled=None):
         self.inspect_calls.append({"window": window, "pid": pid, "max_depth": max_depth})
         return {
             "window": self.window_tree,
@@ -183,7 +183,7 @@ def test_diagnose_reports_healthy_window(app, runner, monkeypatch):
     monkeypatch.setattr(
         cli,
         "plm_diagnosis",
-        lambda window, tree: {"plm_suspected": False, "node_count": 51, "suspended": []},
+        lambda window, tree, **_kw: {"plm_suspected": False, "node_count": 51, "suspended": []},
     )
     result = runner.invoke(app, ["diagnose", "--window", "计算器", "--max-depth", "3"])
     assert result.exit_code == 0
@@ -202,7 +202,7 @@ def test_diagnose_surfaces_plm_hint(app, runner, monkeypatch):
     monkeypatch.setattr(
         cli,
         "plm_diagnosis",
-        lambda window, tree: {
+        lambda window, tree, **_kw: {
             "plm_suspected": True,
             "node_count": 8,
             "suspended": [{"pid": 99, "name": "CalculatorApp.exe"}],
@@ -226,7 +226,7 @@ def test_diagnose_uses_foreground_window_when_title_omitted(app, runner, monkeyp
     monkeypatch.setattr(
         cli,
         "plm_diagnosis",
-        lambda window, tree: {"plm_suspected": False, "node_count": 30, "suspended": []},
+        lambda window, tree, **_kw: {"plm_suspected": False, "node_count": 30, "suspended": []},
     )
     result = runner.invoke(app, ["diagnose"])
     assert result.exit_code == 0
@@ -257,3 +257,92 @@ def test_diagnose_reports_window_not_found(app, runner, monkeypatch):
     assert result.exit_code == 1
     payload = json.loads(result.output)
     assert payload["error"]["code"] == "WINDOW_NOT_FOUND"
+
+
+# ------------------------------------------- --pid 作为窗口约束（diagnose 侧）
+
+
+def test_diagnose_pid_only_picks_window_of_that_pid(app, runner, monkeypatch):
+    client = _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(
+        cli,
+        "plm_diagnosis",
+        lambda window, tree, **_kw: {
+            "plm_suspected": False,
+            "node_count": 30,
+            "suspended": [],
+        },
+    )
+    result = runner.invoke(app, ["diagnose", "--pid", "4242"])
+    assert result.exit_code == 0
+    data = json.loads(result.output)["data"]
+    assert data["window"] == "计算器"
+    assert data["pid"] == 4242
+    assert client.inspect_calls == [{"window": "计算器", "pid": 4242, "max_depth": 6}]
+
+
+def test_diagnose_pid_only_unknown_pid_does_not_use_foreground(app, runner, monkeypatch):
+    """关键回归：以前 --pid 在无 --window 分支被完全忽略，退回前台窗口。"""
+    client = _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(
+        cli, "foreground_window", lambda: {"pid": 4242, "title": "计算器"}
+    )
+    result = runner.invoke(app, ["diagnose", "--pid", "999999"])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["error"]["code"] == "WINDOW_NOT_FOUND"
+    assert "pid=999999" in payload["error"]["message"]
+    assert client.inspect_calls == []
+
+
+def test_diagnose_pid_only_multiple_windows_requires_window(app, runner, monkeypatch):
+    client = _FakeDiagnoseClient()
+    client.windows = [
+        {"title": "标签一 - 文件资源管理器", "pid": 777, "class_name": "CabinetWClass"},
+        {"title": "标签二 - 文件资源管理器", "pid": 777, "class_name": "CabinetWClass"},
+    ]
+    _install_diagnose_client(monkeypatch, client)
+    result = runner.invoke(app, ["diagnose", "--pid", "777"])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["error"]["code"] == "WINDOW_AMBIGUOUS"
+    assert "2 个窗口" in payload["error"]["message"]
+    assert client.inspect_calls == []
+
+
+def test_diagnose_window_and_pid_both_required(app, runner, monkeypatch):
+    """--window 与 --pid 同时给：两者都须匹配，不匹配就报错而不是退回前台。"""
+    client = _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(
+        cli, "foreground_window", lambda: {"pid": 4242, "title": "计算器"}
+    )
+    from appport_bridge.uia import WindowNotFoundError
+
+    def boom(*_args, **_kwargs):
+        raise WindowNotFoundError("pid=111 的子窗口里未找到标题包含 '计算器' 的窗口")
+
+    monkeypatch.setattr(client, "inspect_window", boom)
+    result = runner.invoke(app, ["diagnose", "--window", "计算器", "--pid", "111"])
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"]["code"] == "WINDOW_NOT_FOUND"
+
+
+def test_diagnose_passes_related_pids_for_uwp_host(app, runner, monkeypatch):
+    """UWP：宿主窗口 pid 与内容进程 pid 都要参与挂起匹配。"""
+    client = _FakeDiagnoseClient()
+    client.windows = [
+        {"title": "计算器", "pid": 36684, "class_name": "ApplicationFrameWindow"},
+        {"title": "计算器", "pid": 8028, "class_name": "Windows.UI.Core.CoreWindow"},
+    ]
+    _install_diagnose_client(monkeypatch, client)
+    seen: dict = {}
+
+    def fake_diagnosis(window, tree, **kwargs):
+        seen.update(kwargs)
+        seen["window"] = window
+        return {"plm_suspected": False, "node_count": 30, "suspended": []}
+
+    monkeypatch.setattr(cli, "plm_diagnosis", fake_diagnosis)
+    result = runner.invoke(app, ["diagnose", "--window", "计算器", "--pid", "36684"])
+    assert result.exit_code == 0
+    assert seen["related_pids"] == [8028]

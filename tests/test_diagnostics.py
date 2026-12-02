@@ -216,3 +216,55 @@ def test_plm_diagnosis_survives_wmi_exception(monkeypatch):
     report = diagnostics.plm_diagnosis({"pid": 1, "title": "x"}, _tree(1))
     assert report["plm_suspected"] is False
     assert report["suspended"] == []
+
+
+# --------------------------------------------------------- related_pids / UWP
+
+
+def _window(title: str, pid: int, class_name: str = "ApplicationFrameWindow") -> dict:
+    return {"title": title, "pid": pid, "class_name": class_name}
+
+
+def test_related_window_pids_collects_same_title_other_pids():
+    windows = [
+        _window("设置", 36684),
+        _window("设置", 8028, "Windows.UI.Core.CoreWindow"),
+        _window("别的窗口", 999),
+    ]
+    assert diagnostics.related_window_pids(windows, title="设置", pid=36684) == [8028]
+    assert diagnostics.related_window_pids(windows, title="设置", pid=None) == [36684, 8028]
+
+
+def test_related_window_pids_ignores_blank_title_and_duplicates():
+    assert diagnostics.related_window_pids([_window("x", 1)], title="  ", pid=1) == []
+    windows = [_window("A", 2), _window("A", 2)]
+    # 同一个 pid 只收一次；自身 pid 排除
+    assert diagnostics.related_window_pids(windows, title="A", pid=1) == [2]
+
+
+def test_plm_diagnosis_matches_related_pid(fake_wmi):
+    """UWP 宿主窗口(999) 不挂起，被挂起的是内容进程(300)：related_pids 要能命中。"""
+    fake_wmi["packages"][300] = "Microsoft.Windows.SystemSettings_11.0_x64__8wekyb3d8bbwe"
+    report = diagnostics.plm_diagnosis(
+        {"pid": 999, "title": "设置"}, _tree(1), related_pids=[300]
+    )
+    assert report["plm_suspected"] is True
+    assert [item["pid"] for item in report["suspended"]] == [300]
+
+
+def test_plm_diagnosis_related_pid_beats_known_names(fake_wmi):
+    fake_wmi["packages"][300] = "Microsoft.Windows.SystemSettings_11.0_x64__8wekyb3d8bbwe"
+    report = diagnostics.plm_diagnosis(
+        {"pid": 999, "title": "设置"},
+        _tree(1),
+        known_names={"CalculatorApp.exe"},
+        related_pids=[300],
+    )
+    assert [item["pid"] for item in report["suspended"]] == [300]
+
+
+def test_plm_diagnosis_tolerates_bogus_related_pids(fake_wmi):
+    report = diagnostics.plm_diagnosis(
+        {"pid": 100, "title": "计算器"}, _tree(1), related_pids=["x", None, 100]
+    )
+    assert [item["pid"] for item in report["suspended"]] == [100]
