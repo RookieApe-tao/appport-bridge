@@ -123,6 +123,26 @@ def test_locate_search_depth_out_of_range_falls_back():
     assert any("search_depth" in w for w in warnings)
 
 
+def test_tree_max_children_defaults_to_200():
+    # Everything 这类大结果集窗口一次枚举上千个 ListItem 会超 com_timeout_ms，
+    # 默认就给每层节点数一个上限。
+    config, warnings = parse_config({})
+    assert config.tree.max_children == 200
+    assert warnings == []
+
+
+def test_tree_max_children_zero_means_unlimited():
+    config, warnings = parse_config({"tree": {"max_children": 0}})
+    assert config.tree.max_children == 0
+    assert warnings == []
+
+
+def test_tree_max_children_out_of_range_falls_back():
+    config, warnings = parse_config({"tree": {"max_children": 99999}})
+    assert config.tree.max_children == 200
+    assert any("max_children" in w for w in warnings)
+
+
 def test_focus_settle_ms_is_configurable_and_validated():
     config, warnings = parse_config({"humanize": {"focus_settle_ms": 0}})
     assert config.humanize.focus_settle_ms == 0

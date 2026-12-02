@@ -234,6 +234,68 @@ def test_control_node_walk_and_matches():
     assert not tree.children[0].matches(name="e1")
 
 
+def test_control_node_matches_coerces_numeric_selectors():
+    """YAML 会把 ``automation_id: 10007`` 读成 int，UIA 那边始终是字符串。"""
+    node = ControlNode(
+        control_type="Edit",
+        name="",
+        automation_id="10007",
+        class_name="Edit",
+    )
+    assert node.matches(automation_id=10007)
+    assert node.matches(name=0) is False  # 数字不能匹配到空字符串
+    assert ControlNode(control_type="Button", name="7").matches(name=7)
+
+
+def test_inspect_window_truncates_wide_lists_and_flags_it(fake_config, fake_backend):
+    """Everything 把整个结果集当子项暴露；超出上限要裁剪并在快照里标 truncated。"""
+    from dataclasses import replace
+
+    from appport_bridge.uia import UiaClient
+
+    def truncating_load_children(node, *, max_depth, max_children=0):
+        fake_backend.load_calls.append((node.name, max_depth, max_children))
+        if not node.class_name == "Notepad":
+            return
+        rows = [
+            ControlNode(
+                control_type="ListItem",
+                name=f"row{i}",
+                rect=Rect(0, i * 25, 800, i * 25 + 25),
+                handle=f"wide-{i}",
+            )
+            for i in range(10)
+        ]
+        if max_children > 0 and len(rows) > max_children:
+            rows = rows[:max_children]
+            node.truncated = True
+        node.children = rows
+
+    fake_backend.load_children = truncating_load_children  # type: ignore[method-assign]
+
+    trimmed = replace(fake_config, tree=replace(fake_config.tree, max_children=3))
+    client = UiaClient(trimmed, backend=fake_backend)
+    tree = client.inspect_window(WINDOW, max_depth=1)
+
+    assert len(tree["window"]["children"]) == 3
+    assert tree["window"]["truncated"] is True
+    # 上限必须真的透传给后端，否则截断无从发生
+    assert fake_backend.load_calls[-1][2] == 3
+
+    fake_backend.load_calls.clear()
+    unlimited = UiaClient(fake_config, backend=fake_backend)
+    full = unlimited.inspect_window(WINDOW, max_depth=1)
+    assert len(full["window"]["children"]) == 10
+    assert "truncated" not in full["window"]
+    assert fake_backend.load_calls[-1][2] == fake_config.tree.max_children
+
+
+def test_read_value_passes_max_children_through(client, fake_backend):
+    """read_value 走的也是 _walk_window，同样要带上限。"""
+    client.read_value(WINDOW, control_type="Document")
+    assert fake_backend.load_calls[-1][2] == client.config.tree.max_children
+
+
 def test_rect_geometry():
     rect = Rect(10, 20, 40, 60)
     assert rect.width == 30

@@ -644,3 +644,99 @@ def test_dump_adapter_yaml_renders_path_block():
     assert "{control_type: Pane, index: 0}" in text
     parsed = parse_adapter(yaml.safe_load(text))
     assert validate_adapter([parsed])["ok"] is True
+
+
+# -- read_value：按行读取的行数（max_rows） ---------------------------------
+
+
+def _read_value_step(max_rows) -> dict:
+    return {
+        "action": "read_value",
+        "args": {"window": WINDOW, "name": "结果", "max_rows": max_rows},
+        "selector": {
+            "automation_id": "10020",
+            "control_type": "List",
+            "class_name": "SysListView32",
+            "index": 0,
+        },
+        "method": "uia",
+        "located_by": "automation_id",
+        "ok": True,
+    }
+
+
+def test_build_adapter_draft_read_value_max_rows_literal(tmp_path):
+    session = _session(tmp_path, [_read_value_step(5)])
+    doc, _ = build_adapter_draft(session, tool="search")
+    steps = doc["tools"][0]["steps"]
+    assert [step["action"] for step in steps] == ["read_value"]
+    assert steps[0]["max_rows"] == 5
+    assert doc["tools"][0]["params"] == []
+
+
+def test_build_adapter_draft_read_value_max_rows_parametrized(tmp_path):
+    session = _session(tmp_path, [_read_value_step(5)])
+    doc, _ = build_adapter_draft(session, tool="search", parametrize={0: "limit"})
+    step = doc["tools"][0]["steps"][0]
+    assert step["max_rows"] == "{{limit}}"
+    param = doc["tools"][0]["params"][0]
+    assert param["name"] == "limit"
+    assert param["type"] == "int"
+    assert param["required"] is False
+    assert param["default"] == 5
+
+
+def test_build_adapter_draft_read_value_without_max_rows_omits_field(tmp_path):
+    session = _session(tmp_path, [_read_value_step(0)])
+    doc, _ = build_adapter_draft(session, tool="search")
+    assert "max_rows" not in doc["tools"][0]["steps"][0]
+
+
+def test_dump_adapter_yaml_renders_max_rows(tmp_path):
+    session = _session(tmp_path, [_read_value_step(3)])
+    doc, _ = build_adapter_draft(session, tool="search")
+    text = dump_adapter_yaml(doc)
+    assert "max_rows: 3" in text
+    adapter = parse_adapter(yaml.safe_load(text))
+    assert validate_adapter([adapter])["ok"] is True
+    assert adapter.tool("search")["steps"][0]["max_rows"] == 3
+
+
+def test_dump_adapter_yaml_quotes_numeric_automation_id():
+    """Everything 的 automation_id 是纯数字字符串，不加引号会被 YAML 读成 int。"""
+    doc = {
+        "adapter": {"name": "x", "version": "1.0", "target": {"window_class": "Notepad"}},
+        "tools": [
+            {
+                "name": "t",
+                "description": "d",
+                "params": [],
+                "returns": {"type": "json", "description": "r"},
+                "steps": [
+                    {
+                        "action": "set_text",
+                        "locate": {"automation_id": "10007", "control_type": "Edit"},
+                        "text": "hi",
+                    }
+                ],
+            }
+        ],
+    }
+    text = dump_adapter_yaml(doc)
+    assert 'automation_id: "10007"' in text
+    parsed = yaml.safe_load(text)
+    automation_id = parsed["tools"][0]["steps"][0]["locate"]["automation_id"]
+    assert automation_id == "10007"
+    assert isinstance(automation_id, str)
+
+
+def test_parse_interactive_read_value_max_rows_is_int():
+    action, args = parse_interactive("read_value --name 结果 --max_rows 7")
+    assert action == "read_value"
+    assert args["max_rows"] == 7
+
+
+def test_parse_interactive_rejects_bad_max_rows():
+    with pytest.raises(SessionError) as excinfo:
+        parse_interactive("read_value --max_rows 七")
+    assert "--max_rows 需要整数" in str(excinfo.value)

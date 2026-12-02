@@ -417,3 +417,114 @@ def test_replay_cascades_to_path_when_name_misses(client: UiaClient, fake_backen
     assert envelope["ok"] is True
     assert envelope["data"]["steps"][0]["located_by"] == "path"
     assert [node.name for node in fake_backend.clicked] == ["保存"]
+
+
+# -- read_value max_rows：列表按行读取 ---------------------------------------
+
+
+def _rows_adapter(max_rows) -> dict:
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["params"] = [
+        {
+            "name": "limit",
+            "type": "int",
+            "description": "最多几行",
+            "required": False,
+            "default": 5,
+        }
+    ]
+    data["tools"][0]["steps"] = [
+        {
+            "action": "read_value",
+            "locate": {"automation_id": "10020", "control_type": "List"},
+            "max_rows": max_rows,
+        }
+    ]
+    return data
+
+
+@pytest.mark.parametrize("max_rows", [5, "{{limit}}"])
+def test_max_rows_accepts_int_or_placeholder(max_rows):
+    adapter = parse_adapter(_rows_adapter(max_rows))
+    step = adapter.tool("write_note")["steps"][0]
+    assert step["max_rows"] == max_rows
+
+
+@pytest.mark.parametrize(
+    ("max_rows", "needle"),
+    [
+        ("not-a-number", "必须是整数或占位符"),
+        (-1, "超出范围"),
+        (5001, "超出范围"),
+        (True, "必须是整数或占位符"),
+    ],
+)
+def test_max_rows_rejects_bad_values(max_rows, needle):
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(_rows_adapter(max_rows))
+    assert needle in str(excinfo.value)
+
+
+def test_max_rows_only_allowed_on_read_value():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"] = [
+        {"action": "click", "locate": {"name": "保存"}, "max_rows": 3}
+    ]
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert "max_rows 只支持 read_value" in str(excinfo.value)
+
+
+def test_replay_substitutes_max_rows_placeholder(client: UiaClient, fake_backend):
+    """{{limit}} 回放时要换成真实整数，而不是把字面量丢给 read_value。"""
+    from appport_bridge.uia import ControlNode, Rect
+
+    list_node = ControlNode(
+        control_type="List",
+        name="",
+        automation_id="10020",
+        class_name="SysListView32",
+        rect=Rect(0, 0, 1000, 700),
+        handle="fake-list",
+        children=[
+            ControlNode(
+                control_type="ListItem",
+                name=f"row{i}",
+                rect=Rect(0, i * 25, 1000, i * 25 + 25),
+                handle=f"row-{i}",
+                children=[
+                    ControlNode(
+                        control_type="Text",
+                        name=f"row{i}",
+                        rect=Rect(5, i * 25, 400, i * 25 + 25),
+                        handle=f"cell-{i}",
+                    )
+                ],
+            )
+            for i in range(4)
+        ],
+    )
+    root = ControlNode(
+        control_type="Window",
+        name="Things - Everything",
+        class_name="EVERYTHING",
+        rect=Rect(0, 0, 1000, 800),
+        handle="fake-everything",
+        children=[list_node],
+    )
+    fake_backend.list_windows = lambda: [root]  # type: ignore[method-assign]
+    fake_backend.load_children = (  # type: ignore[method-assign]
+        lambda node, max_depth=None, max_children=0: None
+    )
+
+    adapter_data = _rows_adapter("{{limit}}")
+    adapter_data["adapter"]["target"] = {"window_title_contains": "Things"}
+    adapter = parse_adapter(adapter_data)
+    runner = AdapterRunner(client, adapter, sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"limit": 2})
+
+    assert envelope["ok"] is True
+    result = envelope["data"]["result"]
+    assert result["source"] == "rows"
+    assert result["row_count"] == 2
+    assert [row[0] for row in result["rows"]] == ["row0", "row1"]
