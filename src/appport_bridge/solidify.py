@@ -74,7 +74,14 @@ ACTIONS = (
     "list_windows",
 )
 
-_LOCATE_FIELDS = ("name", "automation_id", "control_type", "class_name", "index")
+_LOCATE_FIELDS = (
+    "name",
+    "automation_id",
+    "control_type",
+    "class_name",
+    "index",
+    "path",
+)
 
 _PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\}\}")
 
@@ -355,6 +362,29 @@ def _type_matches(value: Any, param_type: str) -> bool:
     return False
 
 
+def _parse_locate_path(raw: Any, label: str) -> list[dict]:
+    """校验父链 path：``[{control_type, index}, ...]``，每层 type + 同类型序号。"""
+    if not isinstance(raw, list) or not raw:
+        raise AdapterError(f"{label} 必须是非空数组，形如 [{{control_type: Pane, index: 0}}]")
+    levels: list[dict] = []
+    for position, item in enumerate(raw):
+        level = _require_mapping(item, f"{label}[{position}]")
+        unknown = sorted(set(level) - {"control_type", "index"})
+        if unknown:
+            raise AdapterError(
+                f"{label}[{position}] 含未知字段 {', '.join(unknown)}，可用: control_type, index"
+            )
+        control_type = _optional_str(level.get("control_type"), f"{label}[{position}].control_type")
+        index = level.get("index", 0)
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise AdapterError(f"{label}[{position}].index 必须是整数")
+        if index < 0:
+            raise AdapterError(f"{label}[{position}].index 不能为负")
+        parsed: dict[str, Any] = {"control_type": control_type or "", "index": index}
+        levels.append(parsed)
+    return levels
+
+
 def _parse_step(raw: Any, label: str) -> dict:
     item = _require_mapping(raw, label)
     action = _optional_str(item.get("action"), f"{label}.action")
@@ -377,11 +407,31 @@ def _parse_step(raw: Any, label: str) -> dict:
             )
         if not locate:
             raise AdapterError(f"{label}.locate 不能为空对象")
+        if "path" in locate:
+            locate = dict(locate)
+            locate["path"] = _parse_locate_path(locate["path"], f"{label}.locate.path")
         step["locate"] = dict(locate)
 
     for key in ("text", "value", "keys", "as", "expect", "depth"):
         if key in item and item[key] is not None:
             step[key] = item[key]
+
+    if "point" in item and item["point"] is not None:
+        point = _require_mapping(item["point"], f"{label}.point")
+        unknown = sorted(set(point) - {"x", "y"})
+        if unknown:
+            raise AdapterError(
+                f"{label}.point 含未知字段 {', '.join(unknown)}，可用: x, y"
+            )
+        coords: dict[str, int] = {}
+        for axis in ("x", "y"):
+            if axis not in point:
+                raise AdapterError(f"{label}.point 需要 x 与 y")
+            value = point[axis]
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise AdapterError(f"{label}.point.{axis} 必须是整数坐标")
+            coords[axis] = value
+        step["point"] = coords
 
     if "depth" in step:
         if isinstance(step["depth"], bool) or not isinstance(step["depth"], int):
@@ -404,10 +454,12 @@ def _parse_step(raw: Any, label: str) -> dict:
         raise AdapterError(f"{label}: type_text 需要 text 字段")
     if action == "wait" and "ms" not in step:
         raise AdapterError(f"{label}: wait 需要 ms 字段")
-    # click 必须有定位条件；set_text / read_value 允许省略 locate（引擎会退到
-    # 窗口里唯一的文本控件，或返回窗口文本快照）。
-    if action == "click" and "locate" not in step:
-        raise AdapterError(f"{label}: click 需要 locate 字段")
+    # click 必须有定位条件（locate 或坐标 point）；set_text / read_value 允许省略
+    # locate（引擎会退到窗口里唯一的文本控件，或返回窗口文本快照）。
+    if action == "click" and "locate" not in step and "point" not in step:
+        raise AdapterError(f"{label}: click 需要 locate 或 point 字段")
+    if "point" in step and action != "click":
+        raise AdapterError(f"{label}: point 只支持 click（含坐标回放的点击）")
     return step
 
 
@@ -652,8 +704,12 @@ class AdapterRunner:
                     scope[str(step["as"])] = step_data
                 self._check_expectation(step, step_data, index, scope)
                 record = {"index": index, "action": step["action"], "ok": True}
-                if isinstance(step_data, Mapping) and step_data.get("method"):
-                    record["method"] = step_data["method"]
+                if isinstance(step_data, Mapping):
+                    if step_data.get("method"):
+                        record["method"] = step_data["method"]
+                    # 档位级联的实际命中项：自动化档、name 档、父链档还是坐标档
+                    if step_data.get("located_by"):
+                        record["located_by"] = step_data["located_by"]
                 records.append(record)
                 result_data = step_data
         except AdapterError as exc:
@@ -694,6 +750,7 @@ class AdapterRunner:
             return {"windows": self.client.list_windows()}
 
         locate = _substitute(step.get("locate") or {}, scope)
+        path = locate.get("path") if isinstance(locate.get("path"), list) else None
         kwargs = {
             "name": locate.get("name"),
             "automation_id": locate.get("automation_id"),
@@ -702,8 +759,15 @@ class AdapterRunner:
             "index": int(locate.get("index", 0) or 0),
             "pid": pid,
         }
+        if path:
+            kwargs["path"] = path
 
         if action == "click":
+            if step.get("point"):
+                point = step["point"]
+                return self.client.click_point(
+                    title, int(point["x"]), int(point["y"]), pid=pid
+                )
             return self.client.click_control(title, **kwargs)
         if action == "set_text":
             text = str(_substitute(step["text"], scope))
@@ -837,7 +901,7 @@ def validate_adapter(
             if not tool.get("steps"):
                 issues.append("steps 为空")
             for index, step in enumerate(tool.get("steps", [])):
-                if step["action"] == "click" and "locate" not in step:
+                if step["action"] == "click" and "locate" not in step and "point" not in step:
                     issues.append(f"steps[{index}] click 缺 locate")
             if issues:
                 errors.extend(f"{adapter.name}.{tool['name']}: {issue}" for issue in issues)

@@ -353,3 +353,67 @@ def test_prefer_exact_title_returns_none_when_ambiguous():
 
     candidates = [{"title": "a.txt - Notepad", "pid": 1}, {"title": "b.txt - Notepad", "pid": 1}]
     assert AdapterRunner._prefer_exact_title(candidates, AdapterTarget("Notepad", None, None)) is None
+
+
+# -- 父链定位档 / 级联回放 ------------------------------------------------
+
+
+def test_locate_path_is_parsed_and_validated():
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][0]["locate"] = {
+        "name": "保存",
+        "path": [{"control_type": "Pane", "index": 0}, {"control_type": "Button", "index": 1}],
+    }
+    adapter = parse_adapter(data)
+    step = adapter.tool("write_note")["steps"][0]
+    assert step["locate"]["path"] == [
+        {"control_type": "Pane", "index": 0},
+        {"control_type": "Button", "index": 1},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "needle"),
+    [
+        ([], "非空数组"),
+        ([{"bogus": 1}], "未知字段"),
+        ([{"control_type": "Pane", "index": "x"}], "index 必须是整数"),
+        ([{"control_type": "Pane", "index": -1}], "不能为负"),
+    ],
+)
+def test_locate_path_rejects_bad_shapes(path, needle):
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"][0]["locate"] = {"name": "保存", "path": path}
+    with pytest.raises(AdapterError) as excinfo:
+        parse_adapter(data)
+    assert needle in str(excinfo.value)
+
+
+def test_replay_reports_which_tier_matched(client: UiaClient):
+    """回放结果要把实际命中的档位报出来，便于判断选择器是否退化。"""
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"] = [{"action": "click", "locate": {"automation_id": "SaveButton"}}]
+    runner = AdapterRunner(client, parse_adapter(data), sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is True
+    step = envelope["data"]["steps"][0]
+    assert step["located_by"] == "automation_id"
+
+
+def test_replay_cascades_to_path_when_name_misses(client: UiaClient, fake_backend):
+    """name 档失配（控件名随内容变了）时，应自动降级到父链档并报告 located_by=path。"""
+    data = json.loads(json.dumps(MINIMAL))
+    data["tools"][0]["steps"] = [
+        {
+            "action": "click",
+            "locate": {
+                "name": "这个控件名根本不存在",
+                "path": [{"control_type": "Button", "index": 0}],
+            },
+        }
+    ]
+    runner = AdapterRunner(client, parse_adapter(data), sleep=lambda _s: None)
+    envelope = runner.run("write_note", {"text": "x"})
+    assert envelope["ok"] is True
+    assert envelope["data"]["steps"][0]["located_by"] == "path"
+    assert [node.name for node in fake_backend.clicked] == ["保存"]
