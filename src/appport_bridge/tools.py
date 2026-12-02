@@ -215,7 +215,9 @@ TOOL_DEFINITIONS: list[dict] = [
         "name": "read_value",
         "description": (
             "读取控件的值（ValuePattern 优先，其次 Texts）；不指定控件或 snapshot=true "
-            "时返回整窗文本快照。写入后用它回读校验。"
+            "时返回整窗文本快照。max_rows>0 时把列表/表格控件（List、Table、Tree）"
+            "按行拆成二维数组返回，用于读取搜索结果、文件列表这类表格数据。"
+            "写入后用它回读校验。"
         ),
         "params": [
             _WINDOW_PARAM,
@@ -228,13 +230,30 @@ TOOL_DEFINITIONS: list[dict] = [
                 "required": False,
                 "default": False,
             },
+            {
+                "name": "max_rows",
+                "type": "int",
+                "description": (
+                    "最多读取多少行；0（默认）不按行拆分。仅对列表/表格控件有效，"
+                    "返回 rows（二维数组）与 row_count，value 同时给一份拼接文本"
+                ),
+                "required": False,
+                "default": 0,
+            },
         ],
-        "returns": {"type": "json", "description": "value、source（control/window_snapshot）"},
+        "returns": {
+            "type": "json",
+            "description": "value、source（control/rows/window_snapshot）；max_rows>0 时附 rows 与 row_count",
+        },
         "examples": [
             {
                 "args": {"window": "记事本"},
                 "result_hint": '{"ok": true, "data": {"source": "window_snapshot", "value": "hello"}}',
-            }
+            },
+            {
+                "args": {"window": "Everything", "automation_id": "10020", "max_rows": 5},
+                "result_hint": '{"ok": true, "data": {"source": "rows", "row_count": 5, "rows": [["a.txt", "D:\\\\", "", "2026/12/2 14:22"]]}}',
+            },
         ],
     },
 ]
@@ -399,6 +418,7 @@ def _impl_read_value(client: UiaClient, args: dict) -> Any:
         index=args.get("index", 0),
         pid=args.get("pid"),
         snapshot=bool(args.get("snapshot", False)),
+        max_rows=int(args.get("max_rows", 0) or 0),
     )
 
 

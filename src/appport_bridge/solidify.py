@@ -413,7 +413,7 @@ def _parse_step(raw: Any, label: str) -> dict:
             locate["path"] = _parse_locate_path(locate["path"], f"{label}.locate.path")
         step["locate"] = dict(locate)
 
-    for key in ("text", "value", "keys", "as", "expect", "depth"):
+    for key in ("text", "value", "keys", "as", "expect", "depth", "max_rows"):
         if key in item and item[key] is not None:
             step[key] = item[key]
 
@@ -446,6 +446,14 @@ def _parse_step(raw: Any, label: str) -> dict:
         if item["ms"] < 0 or item["ms"] > 600_000:
             raise AdapterError(f"{label}.ms 超出范围 0–600000")
         step["ms"] = item["ms"]
+
+    if "max_rows" in step:
+        if isinstance(step["max_rows"], bool) or not isinstance(step["max_rows"], int):
+            raise AdapterError(f"{label}.max_rows 必须是整数")
+        if step["max_rows"] < 0 or step["max_rows"] > 5000:
+            raise AdapterError(f"{label}.max_rows 超出范围 0–5000")
+        if action != "read_value":
+            raise AdapterError(f"{label}: max_rows 只支持 read_value")
 
     if action == "set_text" and "text" not in step:
         raise AdapterError(f"{label}: set_text 需要 text 字段")
@@ -774,6 +782,10 @@ class AdapterRunner:
             text = str(_substitute(step["text"], scope))
             return self.client.set_text(title, text, mode="auto", **kwargs)
         if action == "read_value":
+            if step.get("max_rows") is not None:
+                return self.client.read_value(
+                    title, max_rows=int(step["max_rows"]), **kwargs
+                )
             return self.client.read_value(title, **kwargs)
         if action == "press_key":
             keys = str(_substitute(step["keys"], scope))

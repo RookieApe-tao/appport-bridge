@@ -39,6 +39,7 @@ __all__ = [
     "select_backend",
     "normalize_keys",
     "escape_literal_text",
+    "extract_rows",
     "WINDOW_LOOKUP_ATTEMPTS",
 ]
 
@@ -179,6 +180,95 @@ class ControlNode:
         if class_name is not None and self.class_name != class_name:
             return False
         return True
+
+
+# --------------------------------------------------------------------------
+# 列表行抽取
+# --------------------------------------------------------------------------
+
+# 列表容器里"一行"就是这些控件类型；Win32 ListView 走 ListItem，
+# UIA Table/DataGrid 走 DataItem，TreeView 走 TreeItem。
+_ROW_TYPES = ("listitem", "treeitem", "dataitem", "row")
+
+# 一行的多个单元格（列）在这些容器下，Text 是叶子单元格本身。
+_CELL_TYPES = ("text", "edit", "image", "textbox")
+
+
+def _column_spans(node: ControlNode) -> list[tuple[int, int, str]]:
+    """读表头（``Header`` -> ``HeaderItem``）得到列边界与列名。
+
+    拿不到表头就返回空列表，调用方退回「按左边界排序」的降级路径。
+    """
+    for child in node.children:
+        if (child.control_type or "").lower() != "header":
+            continue
+        spans: list[tuple[int, int, str]] = []
+        for item in child.children:
+            if (item.control_type or "").lower() != "headeritem":
+                continue
+            rect = item.rect
+            spans.append((rect.left, rect.right, (item.name or "").strip()))
+        if spans:
+            spans.sort(key=lambda span: span[0])
+            return spans
+    return []
+
+
+def _cell_texts(
+    row: ControlNode, spans: list[tuple[int, int, str]] | None = None
+) -> list[str]:
+    """按视觉顺序返回一行里各单元格的文本。
+
+    有表头时按列归位（空单元格补空串），保证同一列表里每行长度一致、
+    字段能对齐；没有表头就按左边界排序。没有子节点时退回行自己的
+    ``name`` —— 只有一列的场景很常见，此时 ``name`` 就是那一列的值。
+    """
+    cells: list[tuple[ControlNode, str]] = []
+    stack = list(row.children)
+    while stack:
+        node = stack.pop()
+        kind = (node.control_type or "").lower()
+        if kind in _CELL_TYPES:
+            cells.append((node, (node.name or "").strip()))
+            continue
+        stack.extend(node.children)
+    if not cells:
+        text = (row.name or "").strip()
+        return [text] if text else []
+    if spans:
+        aligned = ["" for _ in spans]
+        for cell, text in cells:
+            center = (cell.rect.left + cell.rect.right) // 2
+            for index, (left, right, _) in enumerate(spans):
+                if left <= center < right:
+                    if not aligned[index]:
+                        aligned[index] = text
+                    break
+        return aligned
+    cells.sort(key=lambda item: item[0].rect.left)
+    return [text for _, text in cells]
+
+
+def extract_rows(node: ControlNode, max_rows: int = 0) -> list[list[str]]:
+    """把列表容器拆成 ``[[单元格, ...], ...]``；不是列表就返回空列表。
+
+    ``read_value`` 对容器的默认通道是把所有子孙文本拼成一段字符串，顺序
+    和列归属都丢了。文件管理器的结果列表要求"一行是一条记录、字段能对齐"，
+    所以这里按行节点聚合，再用表头列边界归位（无表头时按左边界排序），
+    行数上限由 ``max_rows`` 控制（``0`` 表示不抽取）。
+    """
+    if max_rows <= 0:
+        return []
+    spans = _column_spans(node)
+    rows: list[list[str]] = []
+    for child in node.children:
+        if (child.control_type or "").lower() in _ROW_TYPES:
+            cells = _cell_texts(child, spans)
+            if cells:
+                rows.append(cells)
+                if len(rows) >= max_rows:
+                    break
+    return rows
 
 
 # --------------------------------------------------------------------------
@@ -1203,6 +1293,7 @@ class UiaClient:
         pid: int | None = None,
         snapshot: bool = False,
         path: list[dict] | None = None,
+        max_rows: int = 0,
     ) -> dict:
         root = self._walk_window(window, pid=pid)
         if snapshot:
@@ -1221,7 +1312,26 @@ class UiaClient:
             require=False,
             path=path,
         )
+        rows = extract_rows(node, max_rows) if max_rows > 0 else []
         value = self._call(lambda: self.backend.read_value(node))
+        if rows:
+            # 列表容器（List / Table / Tree）的 ValuePattern 只给表头或空串，
+            # 真正的内容在行节点里。max_rows>0 时按行返回，value 仍给一份
+            # 人读的拼接文本，保证只看 value 的调用方不被打断。
+            return {
+                "window": root.name,
+                "source": "rows",
+                "located_by": located_by,
+                "control": {
+                    "name": node.name,
+                    "automation_id": node.automation_id,
+                    "control_type": node.control_type,
+                    "class_name": node.class_name,
+                },
+                "rows": rows,
+                "row_count": len(rows),
+                "value": "\n".join(" | ".join(row) for row in rows),
+            }
         if value is None:
             return {
                 "window": root.name,
@@ -1231,7 +1341,7 @@ class UiaClient:
                     lambda: self.backend.window_text_snapshot(root)
                 ),
             }
-        return {
+        result = {
             "window": root.name,
             "source": "control",
             "located_by": located_by,
@@ -1243,6 +1353,10 @@ class UiaClient:
             },
             "value": value,
         }
+        if max_rows > 0:
+            result["row_count"] = 0
+            result["rows"] = []
+        return result
 
     def type_text(
         self,

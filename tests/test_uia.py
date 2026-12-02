@@ -394,3 +394,160 @@ def test_find_window_resilient_reraises_timeout_when_always_stuck(fake_backend, 
     fake_backend.list_windows = always_timeout  # type: ignore[method-assign]
     with pytest.raises(UiaTimeoutError):
         client._find_window_resilient(WINDOW, retry_delay=0.0)
+
+
+# --------------------------------------------------------------------------
+# 列表行抽取（read_value max_rows）：文件管理器的结果列表要按行返回
+# --------------------------------------------------------------------------
+
+
+def _cell(text: str, left: int, right: int, *, kind: str = "Text") -> ControlNode:
+    return ControlNode(
+        control_type=kind,
+        name=text,
+        class_name=kind,
+        rect=Rect(left, 100, right, 125),
+        handle=f"cell-{text}-{left}",
+    )
+
+
+def _header(*columns: tuple[str, int, int]) -> ControlNode:
+    return ControlNode(
+        control_type="Header",
+        name="标头控件",
+        class_name="SysHeader32",
+        rect=Rect(0, 100, 1000, 125),
+        handle="header",
+        children=[
+            ControlNode(
+                control_type="HeaderItem",
+                name=name,
+                rect=Rect(left, 100, right, 125),
+                handle=f"header-{name}",
+            )
+            for name, left, right in columns
+        ],
+    )
+
+
+def _row(*cells: ControlNode) -> ControlNode:
+    return ControlNode(
+        control_type="ListItem",
+        name=cells[0].name if cells else "",
+        rect=Rect(0, 100, 1000, 125),
+        handle=f"row-{id(cells)}",
+        children=list(cells),
+    )
+
+
+def test_extract_rows_aligns_cells_by_header_columns():
+    """空单元格也要占位，否则同一列表里各记录字段会错位。"""
+    from appport_bridge.uia import extract_rows
+
+    node = ControlNode(
+        control_type="List",
+        name="",
+        rect=Rect(0, 0, 1000, 700),
+        handle="list",
+        children=[
+            _header(("名称", 0, 400), ("路径", 400, 800), ("大小", 800, 900), ("修改时间", 900, 1000)),
+            # 没有「大小」单元格 —— 目录行就是这样。
+            _row(_cell("a.txt", 5, 60), _cell("C:\\tmp", 405, 600), _cell("2026/12/2 10:00", 905, 1000)),
+            _row(_cell("b.txt", 5, 60), _cell("C:\\tmp", 405, 600), _cell("1 KB", 805, 850)),
+        ],
+    )
+    rows = extract_rows(node, max_rows=5)
+    assert rows == [
+        ["a.txt", "C:\\tmp", "", "2026/12/2 10:00"],
+        ["b.txt", "C:\\tmp", "1 KB", ""],
+    ]
+
+
+def test_extract_rows_falls_back_to_visual_order_without_header():
+    from appport_bridge.uia import extract_rows
+
+    node = ControlNode(
+        control_type="List",
+        name="",
+        rect=Rect(0, 0, 1000, 700),
+        handle="list",
+        children=[
+            _row(_cell("左", 10, 100), _cell("右", 500, 600)),
+        ],
+    )
+    assert extract_rows(node, max_rows=5) == [["左", "右"]]
+
+
+def test_extract_rows_uses_row_name_for_single_column_list():
+    """只有一个值、没有单元格子节点时，行自己的 name 就是那一列。"""
+    from appport_bridge.uia import extract_rows
+
+    node = ControlNode(
+        control_type="List",
+        name="",
+        rect=Rect(0, 0, 1000, 700),
+        handle="list",
+        children=[_row(_cell("grep.exe", 0, 0))],
+    )
+    node.children[0].children = []
+    node.children[0].name = "grep.exe"
+    assert extract_rows(node, max_rows=5) == [["grep.exe"]]
+
+
+def test_extract_rows_respects_max_rows_and_ignores_non_lists():
+    from appport_bridge.uia import extract_rows
+
+    node = ControlNode(
+        control_type="List",
+        name="",
+        rect=Rect(0, 0, 1000, 700),
+        handle="list",
+        children=[
+            _row(_cell(f"row{i}", 0, 100)) for i in range(4)
+        ],
+    )
+    assert extract_rows(node, max_rows=2) == [["row0"], ["row1"]]
+    assert extract_rows(node, max_rows=0) == []
+    plain = ControlNode(control_type="Pane", name="", handle="pane", children=[_cell("x", 0, 10)])
+    assert extract_rows(plain, max_rows=5) == []
+
+
+def test_read_value_max_rows_returns_rows_envelope(client, fake_backend):
+    """max_rows>0 时返回 source=rows，value 仍给一份可读的拼接文本。"""
+    from appport_bridge.uia import extract_rows  # noqa: F401 - 确保导出
+
+    list_node = ControlNode(
+        control_type="List",
+        name="",
+        automation_id="10020",
+        class_name="SysListView32",
+        rect=Rect(0, 0, 1000, 700),
+        handle="fake-list",
+        children=[_row(_cell("a.txt", 5, 60), _cell("C:\\tmp", 405, 600))],
+    )
+    fake_backend.values["fake-list"] = "标头控件\n名称\n路径"
+
+    root = ControlNode(
+        control_type="Window",
+        name="Things - Everything",
+        class_name="EVERYTHING",
+        rect=Rect(0, 0, 1000, 800),
+        handle="fake-everything",
+        children=[list_node],
+    )
+    fake_backend.list_windows = lambda: [root]  # type: ignore[method-assign]
+    fake_backend.load_children = lambda node, max_depth=None: None  # type: ignore[method-assign]
+
+    result = client.read_value("Things", automation_id="10020", max_rows=3)
+    assert result["source"] == "rows"
+    assert result["row_count"] == 1
+    assert result["rows"] == [["a.txt", "C:\\tmp"]]
+    assert result["value"] == "a.txt | C:\\tmp"
+
+
+def test_read_value_without_max_rows_keeps_legacy_shape(client, fake_backend):
+    fake_backend.values["fake-doc"] = "hello"
+    result = client.read_value(WINDOW, control_type="Document")
+    assert result["source"] == "control"
+    assert result["value"] == "hello"
+    assert "rows" not in result
