@@ -10,6 +10,7 @@ from appport_bridge.uia import (
     Rect,
     UiaClient,
     UiaError,
+    WINDOW_LOOKUP_ATTEMPTS,
     WindowNotFoundError,
 )
 
@@ -191,6 +192,29 @@ def test_window_not_found_lists_hint(client: UiaClient):
     with pytest.raises(WindowNotFoundError) as excinfo:
         client._find_window("不存在")
     assert "当前可用窗口" in str(excinfo.value)
+
+
+def test_inspect_window_retries_transient_enumeration(client: UiaClient, fake_backend):
+    """枚举抖一次（第一次拿不到任何窗口）应自动重试成功，不抛 WINDOW_NOT_FOUND。"""
+    fake_backend.flaky_windows = 1
+    tree = client.inspect_window(WINDOW, max_depth=1)
+    assert tree["window"]["name"] == "假记事本 - Notepad"
+    assert fake_backend.list_windows_calls == 2
+
+
+def test_inspect_window_reports_not_found_after_retries(client: UiaClient, fake_backend):
+    """重试预算用完仍然抖动才报 WINDOW_NOT_FOUND，不会无限重试。"""
+    fake_backend.flaky_windows = 5
+    with pytest.raises(WindowNotFoundError) as excinfo:
+        client.inspect_window(WINDOW, max_depth=1)
+    assert excinfo.value.code == "WINDOW_NOT_FOUND"
+    assert "窗口" in str(excinfo.value)
+    assert fake_backend.list_windows_calls == WINDOW_LOOKUP_ATTEMPTS
+
+
+def test_find_window_resilient_no_retry_when_found(client: UiaClient, fake_backend):
+    client._find_window_resilient(WINDOW)
+    assert fake_backend.list_windows_calls == 1
 
 
 def test_control_node_walk_and_matches():

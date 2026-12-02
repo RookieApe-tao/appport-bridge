@@ -37,6 +37,9 @@ __all__ = [
     "PywinautoBackend",
     "UiautomationBackend",
     "select_backend",
+    "normalize_keys",
+    "escape_literal_text",
+    "WINDOW_LOOKUP_ATTEMPTS",
 ]
 
 
@@ -109,6 +112,10 @@ class Rect:
 
 
 EMPTY_RECT = Rect(0, 0, 0, 0)
+
+# 窗口枚举偶发抖动（应用刚切前台、标签页重建）时的重试预算。
+WINDOW_LOOKUP_ATTEMPTS = 2
+WINDOW_LOOKUP_RETRY_DELAY_S = 0.25
 
 
 @dataclass
@@ -669,6 +676,38 @@ class UiaClient:
         return self._worker.call(fn)
 
     def _find_window(self, window: str, *, pid: int | None = None) -> ControlNode:
+        return self._find_window_once(window, pid=pid)
+
+    def _find_window_resilient(
+        self,
+        window: str,
+        *,
+        pid: int | None = None,
+        attempts: int | None = None,
+        retry_delay: float | None = None,
+    ) -> ControlNode:
+        """把窗口枚举抖动吞一次再报错。
+
+        UIA 枚举偶发会出现“窗口刚被列出又瞬间枚举不到”的情况（应用切前台、
+        标签页重建、进程刚启动）。第一次失败后短暂等待再试一次，仍然找不到
+        才抛 WINDOW_NOT_FOUND，避免把瞬态问题直接暴露给 agent。
+        """
+        total = WINDOW_LOOKUP_ATTEMPTS if attempts is None else attempts
+        delay = WINDOW_LOOKUP_RETRY_DELAY_S if retry_delay is None else retry_delay
+        total = max(1, total)
+        last: WindowNotFoundError | None = None
+        for attempt in range(total):
+            try:
+                return self._find_window_once(window, pid=pid)
+            except WindowNotFoundError as exc:
+                last = exc
+                if attempt + 1 >= total:
+                    break
+                time.sleep(delay)
+        assert last is not None
+        raise last
+
+    def _find_window_once(self, window: str, *, pid: int | None = None) -> ControlNode:
         windows = self._call(self.backend.list_windows)
         if not windows:
             raise WindowNotFoundError("未枚举到任何顶层窗口")
@@ -693,7 +732,7 @@ class UiaClient:
     def _walk_window(
         self, window: str, *, pid: int | None = None, depth: int | None = None
     ) -> ControlNode:
-        root = self._find_window(window, pid=pid)
+        root = self._find_window_resilient(window, pid=pid)
         limit = self.config.locate.search_depth if depth is None else depth
         self._call(lambda: self.backend.load_children(root, max_depth=limit))
         return root
@@ -819,7 +858,7 @@ class UiaClient:
             if include_disabled is None
             else include_disabled
         )
-        root = self._find_window(window, pid=pid)
+        root = self._find_window_resilient(window, pid=pid)
         self._call(lambda: self.backend.load_children(root, max_depth=depth))
 
         def prune(node: ControlNode, remaining: int) -> ControlNode:

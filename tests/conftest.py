@@ -86,9 +86,16 @@ class FakeBackend:
         self.click_error: Exception | None = None
         self.focused_ids: set[str] = set()
         self.foreground_calls: list[ControlNode] = []
+        # 前 N 次 list_windows 返回空列表，用来模拟 UIA 枚举抖动
+        self.flaky_windows = 0
+        self.list_windows_calls = 0
 
     # -- protocol -----------------------------------------------------
     def list_windows(self) -> list[ControlNode]:
+        self.list_windows_calls += 1
+        if self.flaky_windows > 0:
+            self.flaky_windows -= 1
+            return []
         return make_list_windows()
 
     def load_children(self, node: ControlNode, *, max_depth: int) -> None:
