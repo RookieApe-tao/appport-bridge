@@ -181,6 +181,15 @@ appport-bridge record notepad-demo --window "记事本"
 
 示例产物见 [`examples/adapters/recorded-notepad.yaml`](examples/adapters/recorded-notepad.yaml)，完整说明见 [docs/recorder.md](docs/recorder.md)。
 
+另一个例子是第三方软件 **Everything**：把「搜文件」录成 2 步、固化成单个 `search_files` 工具，回放和 MCP 真机调用都拿到真实结果：
+
+```powershell
+appport-bridge run search-files --adapter examples\adapters\everything-search.yaml `
+  --arg "query=appport" --arg "limit=5"
+```
+
+adapter 见 [`examples/adapters/everything-search.yaml`](examples/adapters/everything-search.yaml)，从探索到 MCP 调用每一步的真实输出见 [docs/everything-search.md](docs/everything-search.md)。
+
 ### 5. 真机演示
 
 ```powershell
@@ -214,6 +223,9 @@ appport-bridge record notepad-demo --window "记事本"
 | | `include_disabled` | false | 是否包含不可用控件 |
 | `locate` | `search_depth` | 8 | **定位**用搜索深度（与展示深度分开） |
 | | `priority` | `["automation_id", "name"]` | 定位字段优先级 |
+| `tree` | `max_children` | 100 | 单节点最多取多少个子节点，`0` 为不限制 |
+
+`tree.max_children` 是为"大结果集窗口"准备的：Everything 会把 9000+ 个搜索结果当成 UIA 子项暴露，全量枚举一次就超过 `com_timeout_ms`。设上限后按需取前 N 个，被裁剪的节点在快照里标 `truncated: true`——裁剪是可见的，不会把"没走到那么深"伪装成"没有这个控件"。
 
 `inspect.max_depth` 与 `locate.search_depth` 分开是刻意的：控件树给人看要浅，点击定位要钻到底。
 
