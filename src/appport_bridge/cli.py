@@ -29,6 +29,7 @@ from typing import Any, List, Optional
 import typer
 
 from .config import Config, ConfigError, load_config
+from .diagnostics import plm_diagnosis
 from .recorder import (
     Session,
     SessionError,
@@ -43,11 +44,12 @@ from .recorder import (
 from .solidify import (
     AdapterError,
     AdapterRunner,
+    foreground_window,
     load_adapters,
     validate_adapter,
 )
 from .tools import TOOL_DEFINITIONS, run_tool
-from .uia import UiaClient
+from .uia import UiaClient, UiaError, WindowNotFoundError
 
 __all__ = ["app", "build_typer_app", "main", "package_version"]
 
@@ -388,6 +390,116 @@ def _record(
         _emit({"ok": False, "error": {"code": code, "message": str(exc)}})
         return
     _emit(envelope)
+
+
+@app.command("diagnose")
+def _diagnose(
+    window: Optional[str] = typer.Option(
+        None,
+        "--window",
+        "-w",
+        help="要诊断的窗口标题（子串匹配）；不给则诊断当前前台窗口",
+    ),
+    pid: Optional[int] = typer.Option(
+        None, "--pid", help="目标进程 pid，窗口不唯一时用它锁定"
+    ),
+    max_depth: int = typer.Option(
+        6, "--max-depth", help="inspect 时展开的控件树深度（1-12）"
+    ),
+) -> None:
+    """诊断目标窗口的 UIA 可访问性（控件树 + UWP/PLM 挂起检查），输出 JSON。
+
+    UWP 应用（计算器、设置、画图）不活跃时会被系统挂起：进程还在、窗口还在，
+    但内容树没挂载，UIA 只能看到外壳节点，此时点击必然 CONTROL_NOT_FOUND。
+    这个子命令把"控件树有多大"和"是不是被挂起了"一次性报出来，用来区分
+    「定位写错了」和「应用根本没跑起来」。
+    """
+    try:
+        config = _load_config()
+    except ConfigError as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+        return
+
+    client = UiaClient(config)
+    try:
+        if window:
+            report = client.inspect_window(window, pid=pid, max_depth=max_depth)
+            target = report["window"]
+            resolved_pid = pid
+            if resolved_pid is None:
+                # 诊断要判断"窗口自己的进程是否被挂起"，pid 得先补上。
+                lowered = window.lower()
+                for item in client.list_windows():
+                    if lowered in str(item.get("title") or "").lower():
+                        resolved_pid = item.get("pid")
+                        break
+            meta = {"window": report["window"].get("name"), "pid": resolved_pid}
+        else:
+            windows = client.list_windows()
+            if not windows:
+                _emit(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "WINDOW_NOT_FOUND",
+                            "message": "未枚举到任何顶层窗口",
+                        },
+                    }
+                )
+                return
+            fore = foreground_window()
+            target = None
+            if fore:
+                for item in windows:
+                    if item["pid"] == fore["pid"] and item["title"] == fore["title"]:
+                        target = item
+                        break
+            if target is None:
+                _emit(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "WINDOW_NOT_FOUND",
+                            "message": "没指定 --window，且前台窗口不在可枚举的顶层窗口里；请用 --window 指定",
+                        },
+                    }
+                )
+                return
+            report = client.inspect_window(
+                target["title"], pid=target["pid"], max_depth=max_depth
+            )
+            meta = {"window": target["title"], "pid": target["pid"]}
+    except (UiaError, WindowNotFoundError) as exc:
+        _emit(
+            {
+                "ok": False,
+                "error": {
+                    "code": getattr(exc, "code", "UIA_ERROR"),
+                    "message": str(exc),
+                },
+            }
+        )
+        return
+
+    tree = report["window"]
+    diagnosis = plm_diagnosis(
+        {"pid": meta["pid"], "title": meta["window"] or ""}, tree
+    )
+    _emit(
+        {
+            "ok": True,
+            "data": {
+                "window": meta["window"],
+                "pid": meta["pid"],
+                "backend": report.get("backend"),
+                "max_depth": report.get("max_depth"),
+                "node_count": diagnosis.get("node_count"),
+                "plm_suspected": diagnosis.get("plm_suspected"),
+                "suspended": diagnosis.get("suspended", []),
+                "hint": diagnosis.get("hint"),
+            },
+        }
+    )
 
 
 @app.command("solidify")

@@ -155,3 +155,64 @@ def test_suspended_processes_survives_wmi_failure(monkeypatch):
     """_suspended_thread_pids 内部已兜住异常，这里验证上层拿到空表就返回空。"""
     monkeypatch.setattr(diagnostics, "_suspended_thread_pids", lambda: {})
     assert diagnostics.suspended_processes(packaged_only=True) == []
+
+
+# ------------------------------------------------------------ plm_diagnosis
+
+
+def test_plm_diagnosis_healthy_tree_short_circuits(fake_wmi):
+    """树够大时直接判健康，连 WMI 都不查。"""
+    tree = _tree(20)
+    report = diagnostics.plm_diagnosis({"pid": 100, "title": "计算器"}, tree)
+    assert report == {"plm_suspected": False, "node_count": 21}
+
+
+def test_plm_diagnosis_matches_own_pid(fake_wmi):
+    """窗口自己的进程挂着是直接证据，优先于其它挂起进程。"""
+    report = diagnostics.plm_diagnosis({"pid": 100, "title": "计算器"}, _tree(2))
+    assert report["plm_suspected"] is True
+    assert report["node_count"] == 3
+    assert [item["pid"] for item in report["suspended"]] == [100]
+    assert report["hint"].startswith("【诊断】")
+    assert "计算器" in report["hint"]
+
+
+def test_plm_diagnosis_falls_back_to_known_names(fake_wmi):
+    """窗口 pid 对不上时，退到 known_names 收敛旁证。"""
+    report = diagnostics.plm_diagnosis(
+        {"pid": 999, "title": "设置"},
+        _tree(1),
+        known_names={"CalculatorApp.exe"},
+    )
+    assert report["plm_suspected"] is True
+    assert [item["pid"] for item in report["suspended"]] == [100]
+
+
+def test_plm_diagnosis_no_suspended_processes(fake_wmi, monkeypatch):
+    """树小但一个挂起进程都没有：报不是 PLM 问题，不给 hint。"""
+    monkeypatch.setattr(diagnostics, "suspended_processes", lambda **_: [])
+    report = diagnostics.plm_diagnosis({"pid": 999, "title": "某窗口"}, _tree(1))
+    assert report["plm_suspected"] is False
+    assert "hint" not in report
+    assert report["suspended"] == []
+
+
+def test_plm_diagnosis_known_names_miss_keeps_all_suspended(fake_wmi):
+    """known_names 没命中时保留全部打包挂起进程作旁证（不静默丢弃）。"""
+    report = diagnostics.plm_diagnosis(
+        {"pid": 999, "title": "某窗口"}, _tree(1), known_names={"nothing.exe"}
+    )
+    assert report["plm_suspected"] is True
+    assert [item["pid"] for item in report["suspended"]] == [100]
+
+
+def test_plm_diagnosis_survives_wmi_exception(monkeypatch):
+    """诊断失败不能把异常抛给调用方。"""
+
+    def boom(**_: object) -> list:
+        raise RuntimeError("WMI 挂了")
+
+    monkeypatch.setattr(diagnostics, "suspended_processes", boom)
+    report = diagnostics.plm_diagnosis({"pid": 1, "title": "x"}, _tree(1))
+    assert report["plm_suspected"] is False
+    assert report["suspended"] == []

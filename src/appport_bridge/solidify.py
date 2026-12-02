@@ -55,6 +55,7 @@ __all__ = [
     "AdapterError",
     "AdapterRunner",
     "AdapterTarget",
+    "foreground_window",
     "load_adapter",
     "load_adapters",
     "parse_adapter",
@@ -833,6 +834,11 @@ def _foreground_window() -> dict | None:
     same target pattern; preferring the window the user is looking at keeps
     ``run`` predictable without forcing a pid into every adapter.
     """
+    return foreground_window()
+
+
+def foreground_window() -> dict | None:
+    """当前前台窗口的 ``{"pid", "title"}``；探测失败返回 ``None``（公开给 CLI 用）。"""
     try:
         import win32gui
         import win32process

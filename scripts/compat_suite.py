@@ -26,12 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from appport_bridge.config import load_config  # noqa: E402
-from appport_bridge.diagnostics import (  # noqa: E402
-    MIN_EXPECTED_NODES,
-    count_nodes,
-    plm_hint,
-    suspended_processes,
-)
+from appport_bridge.diagnostics import plm_diagnosis as diagnostics_plm_diagnosis  # noqa: E402
 from appport_bridge.tools import run_tool  # noqa: E402
 
 EVERYTHING_EXE = r"C:\Program Files\Everything\Everything.exe"
@@ -205,33 +200,16 @@ def summarise(tree: dict) -> dict:
 def plm_diagnosis(
     window: dict, tree: dict | None, *, known_names: set[str] | None = None
 ) -> dict:
-    """控件树异常小的时候，查一下是不是 UWP 应用被 PLM 挂起了。
+    """兼容性套件里的薄封装：具体判断在 ``appport_bridge.diagnostics`` 里。
 
     UWP 应用（计算器、设置、画图）不活跃时会被系统挂起：进程还在、窗口还在，
     但内容树没挂载，UIA 只能看到标题栏那几个节点，点击必然 CONTROL_NOT_FOUND。
     这种情况报"定位失败"会误导人，所以单独给一条【诊断】。
 
-    优先看窗口自己的进程 —— 它挂着就是直接证据；没有的话再退到"系统里有没有
-    别的打包应用挂着"，那只是旁证，``known_names`` 用来把旁证收敛到相关进程。
+    判断逻辑只有一份（库里的 ``plm_diagnosis``），CLI 的 ``diagnose`` 子命令
+    和这里共用，避免两处口径漂移。
     """
-    nodes = count_nodes(tree)
-    if nodes >= MIN_EXPECTED_NODES:
-        return {"plm_suspected": False, "node_count": nodes}
-    pid = window.get("pid")
-    suspended = suspended_processes(packaged_only=True)
-    own = [item for item in suspended if pid and item["pid"] == pid]
-    if own:
-        suspended = own
-    elif known_names:
-        wanted = {name.lower() for name in known_names}
-        narrowed = [item for item in suspended if item["name"].lower() in wanted]
-        if narrowed:
-            suspended = narrowed
-    hint = plm_hint(nodes, suspended, window_title=window.get("title", ""))
-    report = {"plm_suspected": hint is not None, "node_count": nodes, "suspended": suspended}
-    if hint:
-        report["hint"] = f"【诊断】{hint}"
-    return report
+    return diagnostics_plm_diagnosis(window, tree, known_names=known_names)
 
 
 def emit_diagnosis(report: dict) -> None:

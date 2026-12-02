@@ -176,3 +176,48 @@ def plm_hint(
         "这多半是 UWP 应用被系统挂起、内容树没有挂载，不是定位写错。"
         "把窗口手动点到前台、等界面画出来再重试；必要时先关掉重开该应用。"
     )
+
+
+def plm_diagnosis(
+    window: Mapping[str, Any],
+    tree: Mapping[str, Any] | None,
+    *,
+    known_names: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """控件树异常小的时候，查一下是不是 UWP 应用被 PLM 挂起了。
+
+    返回 ``{"plm_suspected": bool, "node_count": int, "suspended": [...]}``，
+    命中时再加一个 ``hint`` 字段（带 ``【诊断】`` 前缀，可直接打印）。
+
+    优先看窗口自己的进程 —— 它挂着就是直接证据；没有的话再退到"系统里有没有
+    别的打包应用挂着"，那只是旁证，``known_names`` 用来把旁证收敛到相关进程。
+
+    诊断本身失败（WMI 不可用、权限不足）时返回 ``plm_suspected=False``，
+    绝不把诊断异常抛给调用方。
+    """
+    nodes = count_nodes(tree)
+    if nodes >= MIN_EXPECTED_NODES:
+        return {"plm_suspected": False, "node_count": nodes}
+    try:
+        suspended = suspended_processes(packaged_only=True)
+    except Exception:  # noqa: BLE001 - 诊断不能影响主流程
+        return {"plm_suspected": False, "node_count": nodes, "suspended": []}
+    pid = window.get("pid")
+    own = [item for item in suspended if pid and item["pid"] == pid]
+    if own:
+        suspended = own
+    elif known_names:
+        wanted = {name.lower() for name in known_names}
+        narrowed = [item for item in suspended if item["name"].lower() in wanted]
+        if narrowed:
+            suspended = narrowed
+    hint = plm_hint(nodes, suspended, window_title=str(window.get("title") or ""))
+    report: dict[str, Any] = {
+        "plm_suspected": hint is not None,
+        "node_count": nodes,
+        "suspended": suspended,
+    }
+    if hint:
+        report["hint"] = f"【诊断】{hint}"
+    return report
+

@@ -145,3 +145,115 @@ def test_version_flag_short_form(app, runner):
     result = runner.invoke(app, ["-V"])
     assert result.exit_code == 0
     assert result.output.startswith("appport-bridge ")
+
+
+# ------------------------------------------------------------------ diagnose
+
+
+class _FakeDiagnoseClient:
+    """Stand-in for UiaClient: only the three calls diagnose makes."""
+
+    def __init__(self, config=None) -> None:
+        self.config = config
+        self.window_tree = {"control_type": "Window", "name": "计算器", "children": [{}]}
+        self.windows = [{"title": "计算器", "pid": 4242, "class_name": "ApplicationFrameWindow"}]
+        self.inspect_calls: list[dict] = []
+
+    def list_windows(self):
+        return list(self.windows)
+
+    def inspect_window(self, window, *, pid=None, max_depth=None):
+        self.inspect_calls.append({"window": window, "pid": pid, "max_depth": max_depth})
+        return {
+            "window": self.window_tree,
+            "backend": "pywinauto",
+            "max_depth": max_depth,
+            "include_disabled": False,
+        }
+
+
+def _install_diagnose_client(monkeypatch, client):
+    monkeypatch.setattr(cli, "UiaClient", lambda config: client)
+    cli._STATE["config"] = client.config
+    return client
+
+
+def test_diagnose_reports_healthy_window(app, runner, monkeypatch):
+    client = _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(
+        cli,
+        "plm_diagnosis",
+        lambda window, tree: {"plm_suspected": False, "node_count": 51, "suspended": []},
+    )
+    result = runner.invoke(app, ["diagnose", "--window", "计算器", "--max-depth", "3"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    data = payload["data"]
+    assert data["window"] == "计算器"
+    assert data["pid"] == 4242  # 没给 --pid 时按标题补上
+    assert data["node_count"] == 51
+    assert data["plm_suspected"] is False
+    assert client.inspect_calls == [{"window": "计算器", "pid": None, "max_depth": 3}]
+
+
+def test_diagnose_surfaces_plm_hint(app, runner, monkeypatch):
+    _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(
+        cli,
+        "plm_diagnosis",
+        lambda window, tree: {
+            "plm_suspected": True,
+            "node_count": 8,
+            "suspended": [{"pid": 99, "name": "CalculatorApp.exe"}],
+            "hint": "【诊断】应用被挂起了",
+        },
+    )
+    result = runner.invoke(app, ["diagnose", "--window", "计算器"])
+    assert result.exit_code == 0
+    data = json.loads(result.output)["data"]
+    assert data["plm_suspected"] is True
+    assert data["node_count"] == 8
+    assert data["hint"].startswith("【诊断】")
+    assert data["suspended"][0]["name"] == "CalculatorApp.exe"
+
+
+def test_diagnose_uses_foreground_window_when_title_omitted(app, runner, monkeypatch):
+    client = _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(
+        cli, "foreground_window", lambda: {"pid": 4242, "title": "计算器"}
+    )
+    monkeypatch.setattr(
+        cli,
+        "plm_diagnosis",
+        lambda window, tree: {"plm_suspected": False, "node_count": 30, "suspended": []},
+    )
+    result = runner.invoke(app, ["diagnose"])
+    assert result.exit_code == 0
+    data = json.loads(result.output)["data"]
+    assert data["window"] == "计算器"
+    assert client.inspect_calls[0]["pid"] == 4242
+
+
+def test_diagnose_without_window_or_foreground_fails(app, runner, monkeypatch):
+    _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+    monkeypatch.setattr(cli, "foreground_window", lambda: None)
+    result = runner.invoke(app, ["diagnose"])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["error"]["code"] == "WINDOW_NOT_FOUND"
+
+
+def test_diagnose_reports_window_not_found(app, runner, monkeypatch):
+    from appport_bridge.uia import WindowNotFoundError
+
+    client = _install_diagnose_client(monkeypatch, _FakeDiagnoseClient())
+
+    def boom(*_args, **_kwargs):
+        raise WindowNotFoundError("未找到标题包含 '计算器' 的窗口")
+
+    monkeypatch.setattr(client, "inspect_window", boom)
+    result = runner.invoke(app, ["diagnose", "--window", "计算器"])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["error"]["code"] == "WINDOW_NOT_FOUND"
