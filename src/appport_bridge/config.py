@@ -97,6 +97,17 @@ class InspectConfig:
 
 
 @dataclass(frozen=True)
+class TreeConfig:
+    """Guards applied while walking a control tree."""
+
+    #: Upper bound on how many children a single node may contribute.
+    #: Without it, software that exposes its whole result set as UIA children
+    #: (Everything: 9300+ ListItems) blows past ``timeouts.com_timeout_ms``.
+    #: ``0`` disables the bound and restores the historical behaviour.
+    max_children: int = 200
+
+
+@dataclass(frozen=True)
 class LocateConfig:
     """Order in which control attributes are matched when locating a control."""
 
@@ -116,6 +127,7 @@ class Config:
     humanize: HumanizeConfig = field(default_factory=HumanizeConfig)
     inspect: InspectConfig = field(default_factory=InspectConfig)
     locate: LocateConfig = field(default_factory=LocateConfig)
+    tree: TreeConfig = field(default_factory=TreeConfig)
     source: str | None = None
 
 
@@ -254,6 +266,13 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
     if not ok_search_depth:
         warnings.append("locate.search_depth 非法，使用默认值 8")
 
+    tree_raw = _mapping(data.get("tree"), "tree", warnings)
+    max_children, ok_max_children = _as_int(
+        tree_raw.get("max_children", 200), 200, lo=0, hi=5000
+    )
+    if not ok_max_children:
+        warnings.append("tree.max_children 非法，使用默认值 200")
+
     config = Config(
         timeouts=TimeoutsConfig(
             com_timeout_ms=com_timeout, search_timeout_ms=search_timeout
@@ -273,6 +292,7 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
             max_depth=max_depth, include_disabled=include_disabled
         ),
         locate=LocateConfig(priority=priority, search_depth=search_depth),
+        tree=TreeConfig(max_children=max_children),
     )
     return config, warnings
 

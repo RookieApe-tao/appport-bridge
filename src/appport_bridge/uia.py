@@ -136,6 +136,9 @@ class ControlNode:
     is_password: bool = False
     handle: Any = None
     children: list["ControlNode"] = field(default_factory=list)
+    #: 枚举子节点时因超出上限被裁剪过。裁剪必须能被调用方看见，否则
+    #: 「没有匹配到」会变成「其实有，只是没走那么深」的静默错误。
+    truncated: bool = False
 
     def walk(self) -> Iterable["ControlNode"]:
         yield self
@@ -155,12 +158,14 @@ class ControlNode:
             # 只在是密码框时出现，避免给所有节点平白加一个字段
             payload["is_password"] = True
         if max_depth is not None and depth >= max_depth:
-            payload["truncated"] = bool(self.children)
+            payload["truncated"] = bool(self.children) or self.truncated
             return payload
         payload["children"] = [
             child.to_dict(depth=depth + 1, max_depth=max_depth)
             for child in self.children
         ]
+        if self.truncated:
+            payload["truncated"] = True
         return payload
 
     def matches(
@@ -171,13 +176,16 @@ class ControlNode:
         control_type: str | None = None,
         class_name: str | None = None,
     ) -> bool:
-        if name is not None and self.name != name:
+        # UIA 的 Name / AutomationId / ClassName 一律是字符串，但调用方可能从
+        # YAML / JSON 里拿到纯数字被解析成 int（``automation_id: 10007``，
+        # Everything 就是这样）。两边都按字符串比，避免"值明明一样却匹配不上"。
+        if name is not None and self.name != str(name):
             return False
-        if automation_id is not None and self.automation_id != automation_id:
+        if automation_id is not None and self.automation_id != str(automation_id):
             return False
-        if control_type is not None and self.control_type.lower() != control_type.lower():
+        if control_type is not None and self.control_type.lower() != str(control_type).lower():
             return False
-        if class_name is not None and self.class_name != class_name:
+        if class_name is not None and self.class_name != str(class_name):
             return False
         return True
 
@@ -283,7 +291,9 @@ class UiaBackend(Protocol):
 
     def list_windows(self) -> list[ControlNode]: ...
 
-    def load_children(self, node: ControlNode, *, max_depth: int) -> None: ...
+    def load_children(
+        self, node: ControlNode, *, max_depth: int, max_children: int = 0
+    ) -> None: ...
 
     def click(self, node: ControlNode) -> None: ...
 
@@ -467,24 +477,34 @@ class PywinautoBackend:
                 continue
         return nodes
 
-    def load_children(self, node: ControlNode, *, max_depth: int) -> None:
+    def load_children(
+        self, node: ControlNode, *, max_depth: int, max_children: int = 0
+    ) -> None:
         if not node.handle or max_depth <= 0:
             return
-        try:
-            raw_children = node.handle.children()
-        except Exception:
-            node.children = []
-            return
         children: list[ControlNode] = []
-        for handle in raw_children:
-            try:
-                child = self._window_node(handle)
-            except Exception:
-                continue
-            children.append(child)
+        # 关键：必须走 iter_children() 的懒生成器。Everything 这类把整个
+        # 结果集当子项暴露的软件（实测 9300+ 个 ListItem）用 children()
+        # 一次物化要 40s+，超过 com_timeout_ms 就整次调用失败；懒遍历只
+        # 按上限取前 N 个，约 2.7ms/项。
+        try:
+            iterator = node.handle.iter_children()
+            for handle in iterator:
+                if max_children > 0 and len(children) >= max_children:
+                    node.truncated = True
+                    break
+                try:
+                    children.append(self._window_node(handle))
+                except Exception:
+                    continue
+        except Exception:
+            node.children = children
+            return
         node.children = children
         for child in children:
-            self.load_children(child, max_depth=max_depth - 1)
+            self.load_children(
+                child, max_depth=max_depth - 1, max_children=max_children
+            )
 
     def click(self, node: ControlNode) -> None:
         # 优先走 UIA InvokePattern：不依赖窗口是否在前台、是否被别的窗口遮挡。
@@ -652,23 +672,32 @@ class UiautomationBackend:
         root = auto.GetRootControl()
         return [self._node(child) for child in root.GetChildren()]
 
-    def load_children(self, node: ControlNode, *, max_depth: int) -> None:
+    def load_children(
+        self, node: ControlNode, *, max_depth: int, max_children: int = 0
+    ) -> None:
         if node.handle is None or max_depth <= 0:
             return
+        children: list[ControlNode] = []
+        # 同 pywinauto 后端：TreeWalker 逐个子节点取，绝不 GetChildren() 全量。
         try:
-            raw = node.handle.GetChildren()
+            child = node.handle.GetFirstChildControl()
+            while child is not None:
+                if max_children > 0 and len(children) >= max_children:
+                    node.truncated = True
+                    break
+                try:
+                    children.append(self._node(child))
+                except Exception:
+                    pass
+                child = child.GetNextSiblingControl()
         except Exception:
-            node.children = []
+            node.children = children
             return
-        children = []
-        for handle in raw:
-            try:
-                children.append(self._node(handle))
-            except Exception:
-                continue
         node.children = children
-        for child in children:
-            self.load_children(child, max_depth=max_depth - 1)
+        for item in children:
+            self.load_children(
+                item, max_depth=max_depth - 1, max_children=max_children
+            )
 
     def click(self, node: ControlNode) -> None:
         # 同 pywinauto 后端：先试 InvokePattern（不要求前台、不怕遮挡），
@@ -897,7 +926,12 @@ class UiaClient:
     ) -> ControlNode:
         root = self._find_window_resilient(window, pid=pid)
         limit = self.config.locate.search_depth if depth is None else depth
-        self._call(lambda: self.backend.load_children(root, max_depth=limit))
+        max_children = self.config.tree.max_children
+        self._call(
+            lambda: self.backend.load_children(
+                root, max_depth=limit, max_children=max_children
+            )
+        )
         return root
 
     def _visible(self, node: ControlNode) -> Iterable[ControlNode]:
@@ -1056,7 +1090,12 @@ class UiaClient:
             else include_disabled
         )
         root = self._find_window_resilient(window, pid=pid)
-        self._call(lambda: self.backend.load_children(root, max_depth=depth))
+        max_children = self.config.tree.max_children
+        self._call(
+            lambda: self.backend.load_children(
+                root, max_depth=depth, max_children=max_children
+            )
+        )
 
         def prune(node: ControlNode, remaining: int) -> ControlNode:
             clone = ControlNode(
@@ -1068,6 +1107,7 @@ class UiaClient:
                 enabled=node.enabled,
                 # 密码标记必须跟着快照走：录制器靠它决定"这份文本永远不落盘"
                 is_password=node.is_password,
+                truncated=node.truncated,
             )
             if remaining <= 0:
                 return clone

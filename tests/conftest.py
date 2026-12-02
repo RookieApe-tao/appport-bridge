@@ -27,7 +27,9 @@ def make_list_windows() -> list[ControlNode]:
     ]
 
 
-def make_children(node: ControlNode, *, max_depth: int) -> None:
+def make_children(
+    node: ControlNode, *, max_depth: int, max_children: int = 0
+) -> None:
     """Populate a small deterministic tree, honouring ``max_depth``."""
     if node.name != "假记事本 - Notepad":
         return
@@ -67,6 +69,9 @@ def make_children(node: ControlNode, *, max_depth: int) -> None:
             )
         ]
     node.children = [document, save_button, disabled]
+    if max_children > 0 and len(node.children) > max_children:
+        node.children = node.children[:max_children]
+        node.truncated = True
 
 
 class FakeBackend:
@@ -89,6 +94,8 @@ class FakeBackend:
         # 前 N 次 list_windows 返回空列表，用来模拟 UIA 枚举抖动
         self.flaky_windows = 0
         self.list_windows_calls = 0
+        #: 每次 load_children 的 (node.name, max_depth, max_children)
+        self.load_calls: list[tuple[str, int, int]] = []
 
     # -- protocol -----------------------------------------------------
     def list_windows(self) -> list[ControlNode]:
@@ -98,8 +105,11 @@ class FakeBackend:
             return []
         return make_list_windows()
 
-    def load_children(self, node: ControlNode, *, max_depth: int) -> None:
-        make_children(node, max_depth=max_depth)
+    def load_children(
+        self, node: ControlNode, *, max_depth: int, max_children: int = 0
+    ) -> None:
+        self.load_calls.append((node.name, max_depth, max_children))
+        make_children(node, max_depth=max_depth, max_children=max_children)
 
     def click(self, node: ControlNode) -> None:
         if self.click_error is not None:

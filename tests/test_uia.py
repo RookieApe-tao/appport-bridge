@@ -536,7 +536,7 @@ def test_read_value_max_rows_returns_rows_envelope(client, fake_backend):
         children=[list_node],
     )
     fake_backend.list_windows = lambda: [root]  # type: ignore[method-assign]
-    fake_backend.load_children = lambda node, max_depth=None: None  # type: ignore[method-assign]
+    fake_backend.load_children = lambda node, max_depth=None, max_children=0: None  # type: ignore[method-assign]
 
     result = client.read_value("Things", automation_id="10020", max_rows=3)
     assert result["source"] == "rows"
