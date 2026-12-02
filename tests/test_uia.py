@@ -237,3 +237,89 @@ def test_rect_geometry():
     assert rect.height == 40
     assert rect.center == (25, 40)
     assert rect.to_dict()["bottom"] == 60
+
+
+class _FakeHandle:
+    """极简句柄：只记录 Invoke 与物理点击谁被调用。"""
+
+    def __init__(self, *, invoke_error: Exception | None = None, pattern=None):
+        self.invoked = 0
+        self.clicked = 0
+        self._invoke_error = invoke_error
+        self._pattern = pattern
+        self.iface_invoke = self
+
+    def Invoke(self):
+        if self._invoke_error is not None:
+            raise self._invoke_error
+        self.invoked += 1
+
+    def click_input(self):
+        self.clicked += 1
+
+    def Click(self, **_kwargs):
+        self.clicked += 1
+
+
+class _FakePattern:
+    def __init__(self, *, error: Exception | None = None):
+        self.invoked = 0
+        self._error = error
+
+    def Invoke(self):
+        if self._error is not None:
+            raise self._error
+        self.invoked += 1
+
+
+class _FakeAuto:
+    """冒充 uiautomation 模块的 PatternId。"""
+
+    class PatternId:
+        InvokePattern = 10000
+
+
+def _node_with(handle: _FakeHandle) -> ControlNode:
+    return ControlNode(control_type="Button", name="一", handle=handle)
+
+
+def test_pywinauto_backend_prefers_invoke_pattern():
+    from appport_bridge.uia import PywinautoBackend
+
+    backend = object.__new__(PywinautoBackend)
+    handle = _FakeHandle()
+    backend.click(_node_with(handle))
+    # InvokePattern 可用时不发真实鼠标点击（避免被遮挡吞掉）。
+    assert (handle.invoked, handle.clicked) == (1, 0)
+
+
+def test_pywinauto_backend_falls_back_to_physical_click():
+    from appport_bridge.uia import PywinautoBackend
+
+    backend = object.__new__(PywinautoBackend)
+    handle = _FakeHandle(invoke_error=RuntimeError("没有 InvokePattern"))
+    backend.click(_node_with(handle))
+    assert (handle.invoked, handle.clicked) == (0, 1)
+
+
+def test_uiautomation_backend_prefers_invoke_pattern():
+    from appport_bridge.uia import UiautomationBackend
+
+    backend = object.__new__(UiautomationBackend)
+    backend._auto = _FakeAuto()
+    pattern = _FakePattern()
+    handle = _FakeHandle(pattern=pattern)
+    handle.GetPattern = lambda _pid: pattern  # type: ignore[attr-defined]
+    backend.click(_node_with(handle))
+    assert (pattern.invoked, handle.clicked) == (1, 0)
+
+
+def test_uiautomation_backend_falls_back_to_physical_click():
+    from appport_bridge.uia import UiautomationBackend
+
+    backend = object.__new__(UiautomationBackend)
+    backend._auto = _FakeAuto()
+    handle = _FakeHandle()
+    handle.GetPattern = lambda _pid: None  # type: ignore[attr-defined]
+    backend.click(_node_with(handle))
+    assert handle.clicked == 1

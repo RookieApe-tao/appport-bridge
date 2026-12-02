@@ -357,6 +357,14 @@ class PywinautoBackend:
             self.load_children(child, max_depth=max_depth - 1)
 
     def click(self, node: ControlNode) -> None:
+        # 优先走 UIA InvokePattern：不依赖窗口是否在前台、是否被别的窗口遮挡。
+        # 计算器、设置这类 UWP 按钮被遮挡时物理点击会落到上面的窗口上，
+        # 调用方还以为点成功了。没有 Invoke 的控件（自绘、列表项等）再退物理点击。
+        try:
+            node.handle.iface_invoke.Invoke()
+            return
+        except Exception:  # noqa: BLE001 - 没有 InvokePattern 就退化成鼠标点击
+            pass
         node.handle.click_input()
 
     def click_at(self, x: int, y: int) -> None:
@@ -528,6 +536,19 @@ class UiautomationBackend:
             self.load_children(child, max_depth=max_depth - 1)
 
     def click(self, node: ControlNode) -> None:
+        # 同 pywinauto 后端：先试 InvokePattern（不要求前台、不怕遮挡），
+        # 老式 Win32 控件没有该 Pattern 时再退化成物理点击。
+        auto = self._module()
+        try:
+            pattern = node.handle.GetPattern(auto.PatternId.InvokePattern)
+        except Exception:  # noqa: BLE001 - 取 Pattern 失败视作不支持
+            pattern = None
+        if pattern is not None:
+            try:
+                pattern.Invoke()
+                return
+            except Exception:  # noqa: BLE001 - Invoke 失败再退鼠标点击
+                pass
         node.handle.Click(simulateMove=False, waitTime=0.05)
 
     def click_at(self, x: int, y: int) -> None:
