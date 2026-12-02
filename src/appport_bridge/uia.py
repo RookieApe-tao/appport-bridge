@@ -1353,7 +1353,6 @@ class UiaClient:
             path=path,
         )
         rows = extract_rows(node, max_rows) if max_rows > 0 else []
-        value = self._call(lambda: self.backend.read_value(node))
         if rows:
             # 列表容器（List / Table / Tree）的 ValuePattern 只给表头或空串，
             # 真正的内容在行节点里。max_rows>0 时按行返回，value 仍给一份
@@ -1372,6 +1371,7 @@ class UiaClient:
                 "row_count": len(rows),
                 "value": "\n".join(" | ".join(row) for row in rows),
             }
+        value = self._call(lambda: self.backend.read_value(node))
         if value is None:
             return {
                 "window": root.name,

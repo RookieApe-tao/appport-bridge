@@ -104,7 +104,7 @@ class TreeConfig:
     #: Without it, software that exposes its whole result set as UIA children
     #: (Everything: 9300+ ListItems) blows past ``timeouts.com_timeout_ms``.
     #: ``0`` disables the bound and restores the historical behaviour.
-    max_children: int = 200
+    max_children: int = 100
 
 
 @dataclass(frozen=True)
@@ -268,10 +268,10 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
 
     tree_raw = _mapping(data.get("tree"), "tree", warnings)
     max_children, ok_max_children = _as_int(
-        tree_raw.get("max_children", 200), 200, lo=0, hi=5000
+        tree_raw.get("max_children", 100), 100, lo=0, hi=5000
     )
     if not ok_max_children:
-        warnings.append("tree.max_children 非法，使用默认值 200")
+        warnings.append("tree.max_children 非法，使用默认值 100")
 
     config = Config(
         timeouts=TimeoutsConfig(

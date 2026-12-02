@@ -50,4 +50,4 @@ search_depth = 8
 # 有些软件把整个结果集直接当 UIA 子节点暴露（Everything 实测 9300+ 行），
 # 一次性全量枚举会超过 com_timeout_ms，整次调用报 UIA_TIMEOUT。设上限后
 # 只会按需取前 N 个，被裁剪的节点会在快照里标 truncated = true。
-max_children = 200
+max_children = 100
