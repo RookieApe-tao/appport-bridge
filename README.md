@@ -82,14 +82,18 @@ appport-bridge-mcp --adapter adapters\notepad.yaml
 {
   "mcpServers": {
     "appport-bridge": {
-      "command": "D:\\Project\\appport-bridge\\.venv\\Scripts\\python.exe",
+      "command": "<仓库路径>\\.venv\\Scripts\\python.exe",
       "args": ["-m", "appport_bridge.mcp_server",
-               "--adapter", "D:\\Project\\appport-bridge\\adapters\\notepad.yaml"],
-      "env": { "PYTHONPATH": "D:\\Project\\appport-bridge\\src" }
+               "--adapter", "<仓库路径>\\adapters\\notepad.yaml"],
+      "env": { "PYTHONPATH": "<仓库路径>\\src" }
     }
   }
 }
 ```
+
+把 `<仓库路径>` 换成你 clone 下来的目录（例如 `%USERPROFILE%\\src\\appport-bridge`）。
+如果已经 `pip install -e .`，可以直接用 `"command": "appport-bridge-mcp"`，
+此时 `PYTHONPATH` 可省略，`--adapter` 建议仍写绝对路径（MCP 客户端的工作目录不固定）。
 
 - **有 `--adapter`**：只暴露语义工具（记事本 = `write_note` / `read_note` / `clear_note`）。
 - **加 `--primitives`**：语义工具 + 5 个原语工具一起暴露，方便调试。
