@@ -227,7 +227,7 @@
         "step": "read_value(automation_id=10020 结果列表)",
         "ok": true,
         "source": "control",
-        "value": "D:\\Project\\appport-bridge\\src\n2026/12/2 9:26\nappport_bridge-0.2.0.dist-info\nC:\\Users\\Administrator\\AppData\\Local\\Temp\\appport-coinstall\\Lib\\site-packages\n2026/12/2 9:08\nD:\\Project\\appport-bridge\\.venv\\Lib\\site-packages\n2026/12/2 9:06\nappport_bridge.egg-info\n__editable__.appport_bridge-0.2.0.pth\n1 KB"
+        "value": "<本机路径>\\src\n2026/12/2 9:26\nappport_bridge-0.2.0.dist-info\n<本机路径>\\AppData\\Local\\Temp\\appport-coinstall\\Lib\\site-packages\n2026/12/2 9:08\n<本机路径>\\.venv\\Lib\\site-packages\n2026/12/2 9:06\nappport_bridge.egg-info\n__editable__.appport_bridge-0.2.0.pth\n1 KB"
       },
       {
         "step": "read_value(automation_id=10010 状态栏)",

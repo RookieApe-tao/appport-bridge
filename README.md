@@ -172,6 +172,7 @@ appport-bridge run write-note --adapter adapters\notepad.yaml --pid 12345 --arg 
 - **模拟键入依赖前台窗口**。`set_text(mode="type")` 会短暂抢焦点（已用 `AttachThreadInput` 处理，并做回读校验），无人值守场景优先用 `mode="value"`。
 - **读值是文本快照，不是结构化语义**。容器控件（List / StatusBar）返回的是子项文本拼接。
 - **定位依赖 UIA 语义**。原生控件经常 `Name` 为空、只有数字 `automation_id`；XAML 应用的 `name` 会被本地化和状态污染，优先用 `automation_id`。
+- **长会话下 UWP 内容树可能整体降级**。UWP 应用（计算器、设置、画图等）长时间运行后，UIA 可能只暴露外壳 8 个节点，应用内容树整个消失，此时点击会命中不到控件。重启 `explorer.exe` 可恢复。
 
 ### adapter 层的限制
 

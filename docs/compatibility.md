@@ -112,7 +112,7 @@ Win11 计算器是 WinUI3/XAML，按钮嵌在多层 `Group` 容器里，深度�
  "method": "value_pattern", "control": {"name": "", "automation_id": "10007", "control_type": "Edit"}}
 {"step": "list_windows 标题变化校验", "ok": true, "title": "appport_bridge - Everything"}
 {"step": "read_value(automation_id=10020 结果列表)", "ok": true, "source": "control",
- "value": "D:\\Project\\appport-bridge\\src\n2026/12/2 9:26\nappport_bridge-0.2.0.dist-info\n…\n__editable__.appport_bridge-0.2.0.pth\n1 KB"}
+ "value": "<本机路径>\\src\n2026/12/2 9:26\nappport_bridge-0.2.0.dist-info\n…\n__editable__.appport_bridge-0.2.0.pth\n1 KB"}
 {"step": "read_value(automation_id=10010 状态栏)", "ok": true, "value": "6 个对象"}
 {"step": "cleanup", "report": {"attempts": 1, "remaining": 0,
   "closed": [{"pid": 29348, "title": "appport_bridge - Everything", "attempt": 1, "method": "wm_close"}]}}
