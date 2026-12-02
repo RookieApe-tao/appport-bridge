@@ -1,0 +1,178 @@
+"""UWP / PLM 挂起诊断。
+
+Windows 的 UWP 应用（计算器、设置、画图……）在不活跃时会被 PLM 挂起：进程还活着、
+窗口也还在，但内容树没有挂载，UIA 只能看到外壳（标题栏按钮 + 一个空 Pane）。
+这时候 ``click_control`` 报 ``CONTROL_NOT_FOUND``，看起来像是定位写错了，
+实际是应用根本没跑起来。
+
+这个模块只做两件事：
+
+- ``suspended_processes()``：找出"全部线程都停在 Suspended 等待态"的进程；
+- ``plm_hint()``：控件树节点数异常少 + 存在挂起进程时，拼一句能照着做的提示。
+
+诊断失败一律返回空结果，绝不影响主流程。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Mapping, Sequence
+
+#: 正常应用的内容树远不止这些节点；根 + 标题栏恰好是 8 个左右。
+MIN_EXPECTED_NODES = 12
+
+#: ``Win32_Thread``：ThreadState=5 是 Wait，ThreadWaitReason=5 是 Suspended。
+_STATE_WAIT = 5
+_REASON_SUSPENDED = 5
+
+_SERVICE: Any = None
+
+
+def count_nodes(tree: Mapping[str, Any] | None) -> int:
+    """数一棵 ``inspect_window`` 树的节点数（含根）。"""
+    if not tree:
+        return 0
+    total = 0
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        total += 1
+        stack.extend(node.get("children") or [])
+    return total
+
+
+def _service():  # pragma: no cover - 依赖 WMI
+    global _SERVICE
+    if _SERVICE is None:
+        import win32com.client
+
+        locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+        _SERVICE = locator.ConnectServer(".", "root\\cimv2")
+    return _SERVICE
+
+
+def _package_full_name(process_id: int) -> str | None:  # pragma: no cover - 依赖 Win32
+    """进程是 UWP（打包）应用时返回包全名，否则 ``None``。
+
+    普通 Win32 进程调用会以 ``APPMODEL_ERROR_NO_PACKAGE``(15700) 失败，
+    正好用来区分"UWP 应用被挂起"和"某个后台进程闲着"。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetPackageFullName.restype = wintypes.LONG
+        handle = kernel32.OpenProcess(0x1000, False, int(process_id))  # QUERY_LIMITED
+        if not handle:
+            return None
+        try:
+            length = wintypes.UINT(0)
+            kernel32.GetPackageFullName(handle, ctypes.byref(length), None)
+            if not length.value:
+                return None
+            buffer = ctypes.create_unicode_buffer(length.value)
+            if kernel32.GetPackageFullName(handle, ctypes.byref(length), buffer) != 0:
+                return None
+            return buffer.value or None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _suspended_thread_pids() -> dict[int, int]:
+    """一次查出所有 Suspended 线程，按 pid 聚合成 ``{pid: 挂起线程数}``。"""
+    try:  # pragma: no cover - 依赖 WMI
+        service = _service()
+        rows = service.ExecQuery(
+            "SELECT ProcessHandle FROM Win32_Thread WHERE ThreadWaitReason = 5"
+        )
+        counts: dict[int, int] = {}
+        for row in rows:
+            pid = int(row.ProcessHandle)
+            counts[pid] = counts.get(pid, 0) + 1
+        return counts
+    except Exception:  # noqa: BLE001 - 诊断失败不影响主流程
+        return {}
+
+
+def _thread_states(process_id: int) -> list[tuple[int, int]]:  # pragma: no cover
+    try:
+        service = _service()
+        rows = service.ExecQuery(
+            "SELECT ThreadState, ThreadWaitReason FROM Win32_Thread "
+            f"WHERE ProcessHandle = {int(process_id)}"
+        )
+        return [(int(row.ThreadState), int(row.ThreadWaitReason)) for row in rows]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _process_names() -> dict[int, str]:  # pragma: no cover
+    try:
+        service = _service()
+        rows = service.ExecQuery("SELECT ProcessId, Name FROM Win32_Process")
+        return {int(row.ProcessId): str(row.Name) for row in rows}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def is_suspended(threads: Sequence[tuple[int, int]]) -> bool:
+    """线程全都在 Suspended 等待态 → 进程被 PLM 冻住。"""
+    if not threads:
+        return False
+    return all(
+        state == _STATE_WAIT and reason == _REASON_SUSPENDED for state, reason in threads
+    )
+
+
+def suspended_processes(
+    *, known_names: Iterable[str] | None = None, packaged_only: bool = False
+) -> list[dict[str, Any]]:
+    """枚举当前完全挂起的进程。
+
+    先一次查出所有挂起线程的 pid（一次 WMI 往返），只对这批 pid 复核"是否整个进程
+    都挂着"。``known_names`` 给进程名集合时只保留这些；``packaged_only`` 只留 UWP
+    （打包）应用 —— 桌面进程闲着不动很常见，只有打包应用被挂起才意味着内容树没挂载。
+    """
+    candidates = _suspended_thread_pids()  # pragma: no cover - 依赖 WMI
+    if not candidates:
+        return []
+    wanted = {name.lower() for name in known_names} if known_names else None
+    names = _process_names()
+    result: list[dict[str, Any]] = []
+    for pid in candidates:
+        name = names.get(pid, "")
+        if wanted is not None and name.lower() not in wanted:
+            continue
+        package = _package_full_name(pid)
+        if packaged_only and not package:
+            continue
+        threads = _thread_states(pid)
+        if is_suspended(threads):
+            item: dict[str, Any] = {"pid": pid, "name": name, "threads": len(threads)}
+            if package:
+                item["package"] = package
+            result.append(item)
+    return result
+
+
+def plm_hint(
+    node_count: int,
+    suspended: Sequence[Mapping[str, Any]],
+    *,
+    window_title: str = "",
+    threshold: int = MIN_EXPECTED_NODES,
+) -> str | None:
+    """节点数偏少且确实有进程挂着时，返回一句可执行的提示；否则 ``None``。"""
+    if node_count >= threshold or not suspended:
+        return None
+    names = "、".join(f"{item.get('name')}(pid {item.get('pid')})" for item in suspended[:3])
+    title = f"「{window_title}」" if window_title else "目标窗口"
+    return (
+        f"{title}的控件树只有 {node_count} 个节点（通常远不止），"
+        f"且检测到处于 PLM 挂起状态的进程：{names}。"
+        "这多半是 UWP 应用被系统挂起、内容树没有挂载，不是定位写错。"
+        "把窗口手动点到前台、等界面画出来再重试；必要时先关掉重开该应用。"
+    )

@@ -26,6 +26,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from appport_bridge.config import load_config  # noqa: E402
+from appport_bridge.diagnostics import (  # noqa: E402
+    MIN_EXPECTED_NODES,
+    count_nodes,
+    plm_hint,
+    suspended_processes,
+)
 from appport_bridge.tools import run_tool  # noqa: E402
 
 EVERYTHING_EXE = r"C:\Program Files\Everything\Everything.exe"
@@ -196,6 +202,45 @@ def summarise(tree: dict) -> dict:
     }
 
 
+def plm_diagnosis(
+    window: dict, tree: dict | None, *, known_names: set[str] | None = None
+) -> dict:
+    """控件树异常小的时候，查一下是不是 UWP 应用被 PLM 挂起了。
+
+    UWP 应用（计算器、设置、画图）不活跃时会被系统挂起：进程还在、窗口还在，
+    但内容树没挂载，UIA 只能看到标题栏那几个节点，点击必然 CONTROL_NOT_FOUND。
+    这种情况报"定位失败"会误导人，所以单独给一条【诊断】。
+
+    优先看窗口自己的进程 —— 它挂着就是直接证据；没有的话再退到"系统里有没有
+    别的打包应用挂着"，那只是旁证，``known_names`` 用来把旁证收敛到相关进程。
+    """
+    nodes = count_nodes(tree)
+    if nodes >= MIN_EXPECTED_NODES:
+        return {"plm_suspected": False, "node_count": nodes}
+    pid = window.get("pid")
+    suspended = suspended_processes(packaged_only=True)
+    own = [item for item in suspended if pid and item["pid"] == pid]
+    if own:
+        suspended = own
+    elif known_names:
+        wanted = {name.lower() for name in known_names}
+        narrowed = [item for item in suspended if item["name"].lower() in wanted]
+        if narrowed:
+            suspended = narrowed
+    hint = plm_hint(nodes, suspended, window_title=window.get("title", ""))
+    report = {"plm_suspected": hint is not None, "node_count": nodes, "suspended": suspended}
+    if hint:
+        report["hint"] = f"【诊断】{hint}"
+    return report
+
+
+def emit_diagnosis(report: dict) -> None:
+    hint = report.get("hint")
+    if hint:
+        print(f"  {hint}")
+        sys.stdout.flush()
+
+
 # --------------------------------------------------------------------------
 # 1. 记事本 —— WinUI3，标准 UIA（TextBox / Document + ValuePattern）
 # --------------------------------------------------------------------------
@@ -310,6 +355,14 @@ def probe_calc(config) -> dict:
             "button_count": len(buttons),
             "buttons": buttons[:14],
         })
+        diagnosis = plm_diagnosis(
+            window,
+            inspected["data"]["window"] if inspected["ok"] else None,
+            # UWP 窗口的 pid 是 ApplicationFrameHost，真正的内容进程按镜像名找。
+            known_names={"CalculatorApp.exe"},
+        )
+        steps.append({"step": "plm_diagnosis", **diagnosis})
+        emit_diagnosis(diagnosis)
 
         # 等计算器真正就绪：信息控件能读出来才算 UI 树已挂上。
         for _ in range(40):
