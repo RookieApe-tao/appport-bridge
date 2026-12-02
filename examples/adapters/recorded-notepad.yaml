@@ -1,0 +1,41 @@
+# 由 appport-bridge 录制器自动生成（capture 模式）。
+# 跑 `appport-bridge validate -a <本文件>` 校验，`appport-bridge run <工具名> -a <本文件>` 回放。
+
+adapter:
+  name: append_note
+  version: 1.0
+  description: "由录制 session 固化：notepad-demo.json"
+  target:
+    window_class: Notepad
+    window_title_contains: "appport-record-demo"
+
+tools:
+  - name: append_note
+    description: append_note 的录制流程
+    params:
+      - name: text
+        type: str
+        description: 第 1 步写入的文本
+        required: true
+        default: null
+    returns:
+      type: json
+      description: 最后一步的返回值
+    steps:
+      - action: set_text
+        locate:
+          name: 文本编辑器
+          control_type: Document
+          class_name: RichEditD2DPT
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: Document, index: 0}
+        text: "{{text}}"
+      - action: read_value
+        locate:
+          name: 文本编辑器
+          control_type: Document
+          class_name: RichEditD2DPT
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: Document, index: 0}

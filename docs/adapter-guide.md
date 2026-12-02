@@ -85,9 +85,18 @@ locate:
   name: 保存                # UIA Name
   automation_id: SaveButton # 建议优先，XAML 应用的 Name 会被本地化
   control_type: Button      # Button / Document / Edit / MenuItem ...
-  class_name: Button
+  class_name: Button        # Win32 的类名，比 Name 稳
   index: 0                  # 多个匹配时取第几个
+  path:                     # 父链兜底：从窗口根往下逐层 type + 序号
+    - {control_type: Pane, index: 0}
+    - {control_type: Document, index: 0}
 ```
+
+`locate` 是**级联**的：`automation_id` → `name`(+`control_type`/`class_name`) → `path` → 全字段合取，前一档找不到自动降级下一档。实际命中哪一档会报在返回的 `steps[].located_by`（`automation_id` / `name` / `path` / `all`）和 `result.located_by` 里，排查"为什么点到了别的控件"时先看它。
+
+录制器生成的 `locate` 会把前三档一次性全写上，就是为了让回放能逐档降级 —— 控件改名后仍然点得到。
+
+`path` 的每一层只认 `control_type` 与 `index`，`index` 是**同类型兄弟里的序号**，必须是非负整数。
 
 `press_key` 与 `type_text` 的区别很关键：
 

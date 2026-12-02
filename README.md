@@ -17,17 +17,23 @@
   ┌─────▼──────────────────────┐
   │  solidify.py —— 声明式固化层 │  adapters/notepad.yaml  ──►  write_note(text) / read_note() / clear_note()
   │                            │  adapters/calculator.yaml ──► calculate(a,b,operator) / read_display() / ...
-  └─────┬──────────────────────┘
-        │ 统一是 ToolDefinition v0.1
-  ┌─────▼───────────┬──────────┐
-  │  MCP server     │   CLI    │   两个出口共用同一份定义、schema 生成与返回包装
-  │  (stdio)        │ (typer)  │
-  └─────────────────┴──────────┘
+  └─────▲──────────┬───────────┘
+        │          │ 统一是 ToolDefinition v0.1
+        │   ┌──────▼──────────┬──────────┐
+        │   │  MCP server     │   CLI    │   两个出口共用同一份定义、schema 生成与返回包装
+        │   │  (stdio)        │ (typer)  │
+        │   └─────────────────┴──────────┘
+        │
+  ┌─────┴──────────────────────┐
+  │  recorder.py —— 录制器      │  操作 → session JSON → solidify → adapter YAML
+  └────────────────────────────┘
 ```
 
 一句话：**UIA → ToolDefinition → MCP / CLI 双出口**。工具的声明、参数校验、返回包装只有一份。
 
 模型看到的常是**语义工具**（`write_note`），不是 `click_control(name="保存")` 这种原语 —— 操作路径由 adapter 文件固化，模型不必猜控件名。原语仍然保留，用于调试和写新 adapter。
+
+手写 YAML 不是唯一入口：`recorder.py` 把一次真实操作录成 session，再经 `solidify` 生成 adapter 草稿（见「录制」一节）。
 
 ## 安装
 
@@ -124,7 +130,43 @@ appport-bridge click-control --window 记事本 --name 保存
 appport-bridge run write-note --adapter adapters\notepad.yaml --pid 12345 --arg "text=hi"
 ```
 
-### 4. 真机演示
+### 4. 录制 → 固化 → 回放
+
+不想手写 YAML 时，把一次真实操作录下来，再把 session 固化成 adapter 草稿。
+
+最省事的方式是给任意 CLI 动作加 `--record`：动作照常执行，成功后追加进 session。
+
+```powershell
+# 1) 录制：--record 只给短名，默认落到 %LOCALAPPDATA%\AppPort\sessions\notepad-demo.json
+appport-bridge set-text --window "无标题" --control-type Document --text "你好" --record notepad-demo
+appport-bridge read-value --window "无标题" --control-type Document --record notepad-demo
+
+# 2) 固化：第 1 步的文本参数化成 {{text}}
+appport-bridge solidify --from "$env:LOCALAPPDATA\AppPort\sessions\notepad-demo.json" `
+  --out examples\adapters\recorded.yaml --tool append_note --parametrize 1=text `
+  --window-title-contains "记事本"
+
+# 3) 回放
+appport-bridge run append-note --adapter examples\adapters\recorded.yaml --arg "text=第二次"
+```
+
+也可以进一个交互循环，一步步试、试完存（`quit` 退出）：
+
+```powershell
+appport-bridge record notepad-demo --window "记事本"
+```
+
+固化产物的定位是**级联**的：同一份 `locate` 里同时写 `automation_id`、`name` + `control_type` + `class_name`、父链 `path`，回放时按这个顺序逐档降级，实际命中的档位报在 `steps[].located_by` 里（`automation_id` / `name` / `path` / `all`）。所以控件名被软件改掉、或名字里混进了用户键入的文本，都还能按父链点回去。
+
+几点约定：
+
+- **session 不进仓库**。文件里有你键入的文本，默认写 `%LOCALAPPDATA%\AppPort\sessions\`（`sessions/` 已在 `.gitignore`），可用 `APPPORT_SESSION_DIR` 或 `--record <路径>` 覆盖。
+- **密码框不落盘**。`IsPassword=True` 的控件不记录键入内容，固化成 `{{secret_N}}` 参数，结果字段里的值也会被替换成 `<secret>`。
+- **导出的 adapter 可能写死了你的数据**。未参与 `--parametrize` 的文本值会被列出来警告；分享前加 `--redact-defaults`，它会把这些值连同参数默认值一起抹掉。
+
+示例产物见 [`examples/adapters/recorded-notepad.yaml`](examples/adapters/recorded-notepad.yaml)，完整说明见 [docs/recorder.md](docs/recorder.md)。
+
+### 5. 真机演示
 
 ```powershell
 .\.venv\Scripts\python.exe examples\demo_notepad.py
@@ -132,7 +174,7 @@ appport-bridge run write-note --adapter adapters\notepad.yaml --pid 12345 --arg 
 
 启动记事本（临时文件）→ 枚举窗口 → 打印控件树摘要 → `write_note` 写入 → `read_note` 回读校验 → `clear_note` 清空 → 关闭进程。每一步打印一段 JSON。
 
-### 5. 多软件兼容性
+### 6. 多软件兼容性
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\compat_suite.py all
