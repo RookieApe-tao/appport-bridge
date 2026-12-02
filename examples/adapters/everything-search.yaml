@@ -1,0 +1,46 @@
+# 由 appport-bridge 录制器自动生成（capture 模式）。
+# 跑 `appport-bridge validate -a <本文件>` 校验，`appport-bridge run <工具名> -a <本文件>` 回放。
+
+adapter:
+  name: everything
+  version: 1.0
+  description: Everything 文件搜索：把查询词写进搜索框，读回前 N 行结果
+  target:
+    window_class: EVERYTHING
+    window_title_contains: Everything
+
+tools:
+  - name: search_files
+    description: Everything 文件搜索：把查询词写进搜索框，读回前 N 行结果
+    params:
+      - name: query
+        type: str
+        description: 第 1 步写入的文本
+        required: true
+        default: null
+      - name: limit
+        type: int
+        description: 第 2 步最多读取的行数
+        required: false
+        default: 5
+    returns:
+      type: json
+      description: 最后一步的返回值
+    steps:
+      - action: set_text
+        locate:
+          automation_id: "10007"
+          control_type: Edit
+          class_name: Edit
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: Edit, index: 0}
+        text: "{{query}}"
+      - action: read_value
+        locate:
+          automation_id: "10020"
+          control_type: List
+          class_name: SysListView32
+          path:
+            - {control_type: List, index: 0}
+        max_rows: "{{limit}}"

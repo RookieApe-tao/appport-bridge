@@ -448,10 +448,14 @@ def _parse_step(raw: Any, label: str) -> dict:
         step["ms"] = item["ms"]
 
     if "max_rows" in step:
-        if isinstance(step["max_rows"], bool) or not isinstance(step["max_rows"], int):
-            raise AdapterError(f"{label}.max_rows 必须是整数")
-        if step["max_rows"] < 0 or step["max_rows"] > 5000:
-            raise AdapterError(f"{label}.max_rows 超出范围 0–5000")
+        value = step["max_rows"]
+        # 允许占位符（如 "{{limit}}"），回放时再解析成整数。
+        placeholder = isinstance(value, str) and _PLACEHOLDER.fullmatch(value.strip())
+        if not placeholder:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise AdapterError(f"{label}.max_rows 必须是整数或占位符")
+            if value < 0 or value > 5000:
+                raise AdapterError(f"{label}.max_rows 超出范围 0–5000")
         if action != "read_value":
             raise AdapterError(f"{label}: max_rows 只支持 read_value")
 
@@ -784,7 +788,9 @@ class AdapterRunner:
         if action == "read_value":
             if step.get("max_rows") is not None:
                 return self.client.read_value(
-                    title, max_rows=int(step["max_rows"]), **kwargs
+                    title,
+                    max_rows=int(_substitute(step["max_rows"], scope)),
+                    **kwargs,
                 )
             return self.client.read_value(title, **kwargs)
         if action == "press_key":

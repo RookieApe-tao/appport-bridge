@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -472,7 +473,12 @@ def execute_action(client: UiaClient, action: str, args: Mapping[str, Any]) -> d
     if action == "set_text":
         return client.set_text(window, str(args.get("text") or ""), mode=args.get("mode", "auto"), **common)
     if action == "read_value":
-        return client.read_value(window, snapshot=bool(args.get("snapshot", False)), **common)
+        return client.read_value(
+            window,
+            snapshot=bool(args.get("snapshot", False)),
+            max_rows=int(args.get("max_rows") or 0),
+            **common,
+        )
     if action == "press_key":
         return client.press_key(window, str(args.get("keys") or ""), **common)
     if action == "type_text":
@@ -659,7 +665,7 @@ def parse_interactive(command_line: str) -> tuple[str, dict[str, Any]]:
     elif positional:
         args["text"] = " ".join(positional)
 
-    for numeric in ("index", "pid", "max_depth", "ms"):
+    for numeric in ("index", "pid", "max_depth", "ms", "max_rows"):
         if numeric in args and isinstance(args[numeric], str):
             try:
                 args[numeric] = int(args[numeric])
@@ -741,10 +747,6 @@ def run_interactive(
 # --------------------------------------------------------------------------
 # session → adapter 草稿
 # --------------------------------------------------------------------------
-
-#: 步骤里"那个可参数化的值"叫什么
-_VALUE_FIELD = {"set_text": "text", "type_text": "text", "press_key": "keys", "wait": "ms"}
-
 
 def _point_from_rect(rect: Mapping[str, Any] | None) -> dict[str, int] | None:
     if not rect:
@@ -885,6 +887,27 @@ def build_adapter_draft(
                 )
             else:
                 out["ms"] = int(ms)
+        elif action == "read_value":
+            # 列表按行读取的行数是固化层里唯一值得参数化的数字：
+            # 「搜一下看前几条」比「永远返回录制时的 5 行」有用得多。
+            max_rows = args.get("max_rows")
+            param = parametrize.get(index)
+            if max_rows:
+                if param:
+                    out["max_rows"] = f"{{{{{param}}}}}"
+                    out["_parameterised"] = True
+                    declared.setdefault(
+                        param,
+                        {
+                            "name": param,
+                            "type": "int",
+                            "description": f"第 {index + 1} 步最多读取的行数",
+                            "required": False,
+                            "default": int(max_rows),
+                        },
+                    )
+                else:
+                    out["max_rows"] = int(max_rows)
         if fragile_point:
             out["_fragile"] = True
         steps.append(out)
@@ -975,19 +998,33 @@ def _slug(value: str) -> str:
 # --------------------------------------------------------------------------
 
 
-def _scalar(value: Any) -> str:
+def _scalar(value: Any, *, force_string: bool = False) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
         return "null"
-    if isinstance(value, (int, float)):
+    if not force_string and isinstance(value, (int, float)):
         return str(value)
     text = str(value)
+    if force_string and text and _looks_like_non_string(text):
+        # 纯数字的 AutomationId（Everything 的 ``10007``）不加引号会被 YAML
+        # 读成 int，和 UIA 返回的字符串对不上，整档定位就失效了。
+        return json.dumps(text, ensure_ascii=False)
     if text == "" or any(char in text for char in ":#{}[],&*?|-<>=!%@`\"'\n\t") or text.strip() != text:
         return json.dumps(text, ensure_ascii=False)
     if text.lower() in ("true", "false", "null", "~", "yes", "no"):
         return json.dumps(text, ensure_ascii=False)
     return text
+
+
+_NUMBER_RE = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
+
+
+def _looks_like_non_string(text: str) -> bool:
+    """YAML 会不会把这段文本解析成 int / float / bool / null。"""
+    if text.lower() in ("true", "false", "null", "~", "yes", "no"):
+        return True
+    return bool(_NUMBER_RE.fullmatch(text))
 
 
 def dump_adapter_yaml(doc: Mapping[str, Any]) -> str:
@@ -1044,17 +1081,19 @@ def dump_adapter_yaml(doc: Mapping[str, Any]) -> str:
                 if key == "path" and isinstance(value, list):
                     lines.append("          path:")
                     for level in value:
-                        control_type = _scalar(level.get("control_type", ""))
+                        control_type = _scalar(level.get("control_type", ""), force_string=True)
                         position = int(level.get("index", 0))
                         lines.append(
                             f"            - {{control_type: {control_type}, index: {position}}}"
                         )
                     continue
-                lines.append(f"          {key}: {_scalar(value)}")
+                lines.append(
+                    f"          {key}: {_scalar(value, force_string=key != 'index')}"
+                )
         if step.get("point"):
             point = step["point"]
             lines.append(f"        point: {{x: {int(point['x'])}, y: {int(point['y'])}}}")
-        for key in ("text", "keys", "ms"):
+        for key in ("text", "keys", "ms", "max_rows"):
             if key in step:
                 lines.append(f"        {key}: {_scalar(step[key])}")
     return "\n".join(lines) + "\n"
