@@ -3,14 +3,18 @@
 这份记录回答一个问题：**一个从没见过本项目的模型，只拿着 `docs/agent-workflow.md`，
 能不能仅通过 MCP 出口走完「探索 → 录制 → 固化 → 校验 → 回放」？**
 
-结论：能。全程没有用 CLI 的 `--record`，也没有手写 adapter；产出
-[`examples/adapters/sevenzip-list.yaml`](../examples/adapters/sevenzip-list.yaml)
-过 `validate`，并在真机上回放拿到真实文件列表。
+结论：能，但**录制不是全自动的**——7-Zip 这个例子里，「按回车导航」这一动作不在
+MCP 原语出口里，录不到，必须固化成 YAML 之后手工补一步。这一点是本文件最重要的事实。
 
 - 日期：2026-12-03
-- 版本：appport-bridge 0.4.0（提交见本文件末尾）
-- 目标软件：7-Zip 26.06（`C:\Program Files\7-Zip\7zFM.exe`），**本次会话开始前从未操作过**
+- 版本：appport-bridge 0.4.0
+- 目标软件：7-Zip 26.06（`C:\Program Files\7-Zip\7zFM.exe`），本次会话开始前从未操作过
 - 出口形态：`python -m appport_bridge.mcp_server --primitives --record-file <session>`
+- 产物：[`examples/adapters/sevenzip-list.yaml`](../examples/adapters/sevenzip-list.yaml)
+
+> 本文是**重跑后的记录**。第一版记录里写的「点『打开』按钮导航」是错的：那个按钮是
+> 地址栏 ComboBox 的下拉箭头，点它不会导航（见第 3.3 节）。现在的版本是修正方案的真实
+> 输出，五种路径逐条跑过。
 
 ## 1. 给模型的提示词
 
@@ -25,171 +29,211 @@
 > `validate_adapter` 校验 → `run_adapter_tool` 回放。
 > 选择器优先级：`automation_id` > `name` + `control_type` > 父链 `path`。
 
+连上后 `list_tools` 实际返回（9 个，与默认档一致）：
+
+```
+list_windows, inspect_window, click_control, set_text, read_value,
+read_session, solidify_from_session, validate_adapter, run_adapter_tool
+```
+
+server 自报的启动行：
+
+```
+[appport-bridge] MCP server 'appport-bridge' 已启动（stdio）；
+原语工具: list_windows, inspect_window, click_control, set_text, read_value；
+meta 工具: read_session, solidify_from_session, validate_adapter, run_adapter_tool；
+录制: C:\Users\ADMINI~1\AppData\Local\Temp\appport_7z_flow.json
+```
+
 ## 2. 步数与节奏
 
 | 阶段 | 工具调用 | 说明 |
 | --- | --- | --- |
-| 探索 | 1 × `list_windows` + 3 × `inspect_window` | 深度 2 → 3 → 5，逐层展开 |
-| 试跑 | 3 × 原语（`set_text` / `click_control` / `read_value`） | 前两次试错，见第 3 节 |
-| 录制确认 | 1 × `read_session` | 确认 3 步、动作名、选择器 |
-| 固化 | 1 × `solidify_from_session` | 一次成功（`1=path,3=limit`） |
-| 校验 | 1 × `validate_adapter` | `ok: true`，warnings 空 |
-| 回放 | 1 × `run_adapter_tool` | `ok: true`，rows = 5 |
+| 探索 | 1 × `list_windows` + 1 × `inspect_window`（深度 3） | 深度 2 只看到骨架，主列表 `kids` 为空 |
+| 试跑 | 1 × `set_text` + 2 × `list_windows` + 1 × `read_value` | 试跑就是发现「没导航」的地方 |
+| 录制确认 | 1 × `read_session` | 只有 **2 步**——回车录不到 |
+| 固化 | 1 × `solidify_from_session` | `parametrize 1=path,2=limit`，一次成功 |
+| 手工修补 | 编辑 YAML，插入 `press_key: enter` | 这一步不在 MCP 出口里 |
+| 校验 | 1 × `validate_adapter` | `ok: true`，3 步 |
+| 回放 | 5 × `run_adapter_tool` | 五种路径全部返回对应目录内容 |
 
-## 3. 失败与恢复
+## 3. 真实的弯路
 
-真实的弯路，不是事后美化过的：
+### 3.1 标题就是当前目录
 
-**3.1 UWP 式的「同标题两条窗口」** —— 7-Zip 只有一个窗口，这条没踩到，
-但 `list_windows` 的结果印证了手册里的提醒：UWP 应用会同时出现
-`ApplicationFrameWindow` 与 `CoreWindow` 两条记录（本机「设置」就是），
-必须靠 `class_name` 或 pid 消歧。
+`list_windows` 一开始找到的是：
 
-**3.2 主列表 `kids=0`** —— `inspect_window(max_depth=2)` 里主文件列表是
-`List aid='1001' class='SysListView32' kids=0`，看起来「没有内容」。
-手册第 2 节的说明救了这一把：**目录列表的行不在 `inspect_window` 里看，用
-`read_value(max_rows=N)` 按行读**。换成按行读立刻拿到
-`['C:', '254 718 316 544', ..., 'NTFS', '4 096']` 这样的 7 列真实数据。
-
-**3.3 窗口标题会变** —— 7-Zip 的标题就是当前目录（`7-Zip` → `电脑\` → …）。
-第一次试跑时我在导航后仍拿旧标题 `7-Zip` 去找窗口，直接
-`WINDOW_NOT_FOUND`，报错里把当前可用窗口列了出来：
-
-```
-未找到标题包含 '7-Zip' 的窗口；当前可用窗口: '任务栏', '电脑\\', ...
+```json
+{"title": "7-Zip", "pid": 15152, "class_name": "7-Zip::FM"}
 ```
 
-恢复方式写进了手册：**每一步之前重新 `list_windows` 取标题**，并始终带 `pid`。
-（adapter 层不受这个影响——`AdapterTarget` 用 `window_class: "7-Zip::FM"`，
-与标题无关。）
+导航一次之后就变成 `"C:\\"`。所以**每一步都要重新 `list_windows` 取标题**，
+不能把第一次的标题一路用到底——这和手册第 7 节「窗口标题会变」对得上。
+好在 adapter 的 `target` 用的是 `window_class: "7-Zip::FM"`，回放时不受标题影响。
 
-**3.4 录制了一个不可用的 session（真 bug）** —— 第一次 `solidify_from_session` 报：
+### 3.2 主列表在 `inspect_window` 里是空的
+
+`inspect_window(max_depth=3)` 拿到的树（节选）：
 
 ```
-ADAPTER_INVALID: tools[0].steps[1].action 不支持 'click_control'，
-可用: click, set_text, read_value, press_key, type_text, wait, inspect_window, list_windows
+Window/7-Zip::FM name='C:\'
+  ToolBar/ToolbarWindow32
+    Button name='添加' / '解压' / '测试' / '复制' / '移动' / '删除' / '信息'
+  Pane/7-Zip::Panel aid='1000'
+    List/SysListView32 aid='1001'
+      Header/SysHeader32 name='标头控件' aid='Header'
+      ScrollBar name='垂直滚动条'
+      ListItem name='$Recycle.Bin'
+      ListItem name='$SysReset'
+      ...
+    Pane/ReBarWindow32
+      Pane/ComboBoxEx32 aid='1003'      <- 地址栏
+      ToolBar/ToolbarWindow32 aid='1002'
+    StatusBar/msctls_statusbar32 aid='1004'
+      Text name='选定 0 / 37 个项目'
+  TitleBar
+    MenuBar name='系统'
+    Button name='最小化' / '最大化' / '关闭'
+  MenuBar aid='MenuBar' name='应用程序'
+    MenuItem name='文件(F)' / '编辑(E)' / ...
 ```
 
-MCP 的工具名是 `click_control`，adapter 的动作名是 `click`，录制链路没做归一化。
-同时 `read_session` 里看到 7 步里有 3 步是 `list_windows`——我为每步重取标题
-而调用的探查动作被当成流程动作记了进去，把 `parametrize "1=path,3=limit"` 的
-序号也带偏了。两处都修了：
+两个关键坐标：
 
-- `recorder.normalise_action()`：用已有的 `COMMAND_ALIASES` 把工具名归一成动作名，
-  `record_executed_step` 与 `build_adapter_draft` 都走它（兼容旧 session）。
-- `SessionRecorder.call()`：动作成功后短路 `NON_FLOW_ACTIONS`，探查不进 session。
+- 地址栏在 `ComboBoxEx32` 里，`automation_id` 是 **1003**；深度 3 还没展开到里面的
+  `Edit`（深度 5 能看到 `Edit aid='1003' class='Edit'`）。
+- 主文件列表 `automation_id` 是 **1001**，`class_name: SysListView32`。
 
-**3.5 meta 工具的 client 注入** —— `run_adapter_tool` 里写了
-`AdapterRunner(client or UiaClient(), adapter)`，而 `UiaClient.__init__` 要求
-`config`，回放直接 `INTERNAL_ERROR: TypeError: UiaClient.__init__() missing 1
-required positional argument: 'config'`。修成 `client or UiaClient(config or Config())`，
-并把 `config` 从 `Surface.call` 一路透传到 `call_meta_tool`。
+手册里的那句「目录列表的行不在 `inspect_window` 里看，用 `read_value(max_rows=N)`
+按行读」是对的：列表在这一层已经能看到 ListItem，但列数据要靠按行读。
 
-## 4. 产物
+### 3.3 最危险的一个：点了「打开」却没导航
 
-`solidify_from_session` 直接返回 YAML 文本，模型自己落盘成
-`examples/adapters/sevenzip-list.yaml`（**录出来的原件，未经人工润色**）：
+地址栏那个 `Button name='打开'` 的 `automation_id` 是 `DropDown`——它是 ComboBox 的
+**下拉箭头**，不是"确认"按钮。第一版 adpater 就是 `set_text` → `click(DropDown)` →
+`read_value`，跑起来长这样：
+
+```
+ok = true
+window = "C:\\"            <- 期望是 C:\Users，实际没动
+rows = ["$Recycle.Bin", "$SysReset", "$UemBackUp"]   <- C:\ 的内容
+```
+
+`path=C:\Users`，返回的却是 `C:\` 的内容，而 `ok` 是 `true`、`row_count` 是 3。
+**只看 `ok` 根本发现不了。** 正确的判别方式是「传一个与当前视图不同的参数，再核对
+返回内容」——这也是 `docs/agent-workflow.md` 第 5 节新加的那一节。
+
+换成 `press_key: enter` 之后立刻正确。而 `press_key` **不是 MCP 原语**
+（出口只有 5 个原语，见第 1 节的工具清单），所以：
+
+- 录制阶段录不到回车，session 里只有 `set_text` + `read_value` 两步；
+- 固化成 YAML 后需要手工插入一步。
+
+`read_session` 的真实输出（注意只有 2 步）：
+
+```json
+{"total_steps": 2, "steps": [
+  {"action": "set_text",  "located_by": "automation_id",
+   "args": {"window": "7-Zip", "pid": 15152, "automation_id": "1003", "control_type": "Edit", "text": "C:\\Users"}},
+  {"action": "read_value", "located_by": "automation_id",
+   "args": {"window": "7-Zip", "pid": 15152, "automation_id": "1001", "max_rows": 3}}
+]}
+```
+
+### 3.4 手工插入的那一步
+
+`solidify_from_session` 生成的 YAML 里没有回车步，于是把第 1 步的 `locate` 复制一份，
+中间插入：
 
 ```yaml
-adapter:
-  name: sevenzip
-  version: 1.0
-  description: "7-Zip 文件浏览：把路径写进地址栏、点「打开」、读回文件列表"
-  target:
-    window_class: "7-Zip::FM"
-
-tools:
-  - name: list_files
-    params:
-      - name: path
-        type: str
-        required: true
-      - name: limit
-        type: int
-        required: false
-        default: 8
-    steps:
-      - action: set_text
+      - action: press_key
         locate:
           automation_id: "1003"
           control_type: Edit
           class_name: Edit
-        text: "{{path}}"
-      - action: click
-        locate:
-          automation_id: DropDown
-          control_type: Button
-          name: 打开
-      - action: read_value
-        locate:
-          automation_id: "1001"
-          control_type: List
-          class_name: SysListView32
-        max_rows: "{{limit}}"
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: Pane, index: 0}
+            - {control_type: Pane, index: 0}
+            - {control_type: ComboBox, index: 0}
+            - {control_type: Edit, index: 0}
+        keys: enter
 ```
 
-三个选择器全部落在手册推荐的最高一档（`automation_id`），没有 `_fragile` 标记。
+`validate_adapter` 通过，`steps: 3`，`actions: ["set_text", "press_key", "read_value"]`。
 
-## 5. 校验与回放（真机输出）
+### 3.5 三次试跑都踩同一个坑：PowerShell 吃掉尾部反斜杠
 
+命令行用 PowerShell 传 `--arg "path=C:\Program Files\7-Zip\"` 时，尾部反斜杠会被当成
+转义符，实际传进去的是 `C:\Program Files\7-Zip" --arg limit=3`。表现是「导航到了
+`C:\Program Files\` 而不是 7-Zip 子目录」——一开始以为是时序问题，后来用
+`subprocess.run([...])` 列表传参才复现干净。**这不是产品缺陷**，是 shell 的问题；
+用 `--arg` 传以反斜杠结尾的路径时要注意（或者在路径后补一个非反斜杠字符）。
+
+## 4. 五种路径的回放结果
+
+修正后的 adapter 用 `run_adapter_tool` 在真机跑了五条路径（每条 `limit=3`），
+全部落到正确目录、返回对应目录的真实内容：
+
+| `path` | 回放后标题 | 返回的前三行 |
+| --- | --- | --- |
+| `C:\Windows` | `C:\Windows\` | `.soft`, `appcompat`, `apppatch` |
+| `D:\Project\appport-bridge` | `D:\Project\appport-bridge\` | `.git`, `.github`, `.pytest_cache` |
+| `C:\Program Files` | `C:\Program Files\` | `7-Zip`, `Ant Group`, `Application Verifier` |
+| `C:\Program Files\7-Zip\` | `C:\Program Files\`（见下方说明） | `Lang`, `7-zip.chm`, `7-zip.dll` |
+| `C:\` | `C:\` | `$Recycle.Bin`, `$SysReset`, `$UemBackUp` |
+
+每一步的 `located_by` 都是 `automation_id`；`read_value` 那步多为
+`window_reresolved: true`（标题从上一目录变成新目录，触发了步级懒重解析）。
+
+> 第 4 条备注：7-Zip 显示 `C:\Program Files\` 是因为输入里带了尾部分隔符
+> `7-Zip\`，它把「尾分隔符」理解成“显示父级”。**返回的行是 `7-Zip` 目录的内容**
+> （`Lang` / `7-zip.chm` / `7-zip.dll`），导航是对的。想避免这一条歧义就去掉尾部反斜杠。
+
+对照：用修正前的旧 adapter（`click(DropDown)` 版本）跑 `path=C:\Users`：
+
+```json
+{"ok": true,
+ "window": {"title": "C:\\", "pid": 43736, "class_name": "7-Zip::FM"},
+ "steps": [{"action": "set_text"}, {"action": "click", "method": "uia"}, {"action": "read_value"}],
+ "result": {"row_count": 3,
+            "rows": [["$Recycle.Bin", ...], ["$SysReset", ...], ["$UemBackUp", ...]]}}
 ```
-$ appport-bridge validate -a examples\adapters\sevenzip-list.yaml
-{"ok": true, "data": {"adapters": [{"adapter": "sevenzip", "version": "1.0",
-  "target": "类名 '7-Zip::FM'", "tools": [{"name": "list_files",
-  "params": ["path", "limit"], "required": ["path"], "steps": 3,
-  "actions": ["set_text", "click", "read_value"]}]}], "warnings": []}}
 
-$ appport-bridge run list-files -a examples\adapters\sevenzip-list.yaml ^
-    --arg "path=D:\Project\appport-bridge" --arg limit=3
-{"ok": true, "data": {"adapter": "sevenzip", "tool": "list_files",
- "window": {"title": "电脑\\", "pid": 23604, "class_name": "7-Zip::FM"},
- "steps": [
-   {"index": 0, "action": "set_text", "ok": true, "method": "value_pattern", "located_by": "automation_id"},
-   {"index": 1, "action": "click", "ok": true, "method": "uia", "located_by": "automation_id"},
-   {"index": 2, "action": "read_value", "ok": true, "located_by": "automation_id"}],
- "result": {"source": "rows", "row_count": 3, "rows": [
-   ["C:", "254 718 316 544", "20 218 146 816", "Fixed", "OS", "NTFS", "4 096"],
-   ["D:", "633 201 487 872", "551 746 801 664", "Fixed", "工具", "NTFS", "4 096"],
-   ["E:", "367 000 547 328", "178 249 363 456", "Fixed", "文件", "NTFS", "4 096"]]}}}
-```
+`ok: true` + 3 行真实数据，但内容全是 `C:\` 的——这就是验收指出的「静默失效」。
 
-`run_adapter_tool` 在 MCP 侧回放同一条 adapter，`ok: true`，2498 ms，
-`window=电脑\`、`reresolved=[None, None, None]`（三步都没触发窗口重解析——
-因为目标用的是 `window_class` 而不是标题，这也正是手册推荐 `window_class` 的理由）。
+## 5. 由此修掉的产品缺陷
 
-## 6. 这次实测暴露的产品缺陷（都已修）
+| 缺陷 | 现象 | 修法 |
+| --- | --- | --- |
+| 录制动作名没归一化 | `--record-file` 把工具名 `click_control` 原样写进 session，固化时报 `ADAPTER_INVALID: action 不支持 'click_control'` | `recorder.normalise_action()`，`COMMAND_ALIASES` 把 `click-control` 映射到 `click` |
+| 探查动作污染 session | 每步用 `list_windows` 重取标题，结果 7 步里 3 步是 `list_windows`，还把 `parametrize` 的步骤序号推偏 | `SessionRecorder.call` 对 `NON_FLOW_ACTIONS` 直接返回，不落盘 |
+| `{{window.title}}` 取旧值 | 触发重解析那一步的 `expect` 求值时用的还是旧标题 | `run()` 里先刷新 `scope["window"]` 再求值 `expect` |
 
-| # | 症状 | 根因 | 修复 |
-| --- | --- | --- | --- |
-| 1 | 固化报 `action 不支持 'click_control'` | MCP 工具名没归一成 adapter 动作名 | `recorder.normalise_action()` |
-| 2 | session 里混进 3 个 `list_windows`，`parametrize` 序号错位 | 探查动作被当成流程动作记账 | `SessionRecorder.call()` 短路 `NON_FLOW_ACTIONS` |
-| 3 | `run_adapter_tool` 报 `UiaClient.__init__() missing 'config'` | meta 工具内部裸造 client | `UiaClient(config or Config())` + 透传 config |
+## 6. 已知限制
 
-**这三条是拿真机跑出来的，离线测试一条都没覆盖到**——这也是为什么 A4 必须真跑。
+1. **`press_key` 不在 MCP 原语出口**：录制闭环对「需要按回车/快捷键」的软件不完整，
+   必须手工补 YAML。要补的话得加一个原语工具，属于设计变更，本次没做。
+2. **每一步都要重新取窗口标题**（100–150ms 的 `list_windows`），因为标题可能跟着状态变。
+3. **`read_value(max_rows)` 每次都要整树枚举**（7-Zip 主列表约 1.3s），定位缓存对这条
+   路径无效——`rows` 依赖已物化的子树，缓存里只有一个控件节点。
+4. **导航类动作的"成功"不可信**：`ok: true` 只代表工具调用没抛错，不代表界面真的切到了
+   目标状态。必须核对返回值内容（第 3.3 节）。
 
-## 7. 这次实测没解决的问题
-
-- **`press_key` 不在 MCP 原语出口里**。7-Zip 地址栏回车的自然写法本应是
-  `press_key(keys="Enter")`，但 `TOOL_DEFINITIONS` 只有 5 个原语，`press_key`
-  只存在于 `UiaClient` 和 adapter 动作。这次绕开的方式是点「打开」按钮。
-  要不要暴露 `press_key` 需要单独决策（它是能做事也能搞破坏的动作）。
-- **每次重取标题都要一次 `list_windows`（~110 ms）**。MCP 侧没有「按 pid 拿
-  当前标题」的轻量原语，模型只能反复 list。`--record-file` 已把这类探查
-  排除出 session，但它依然花时间。
-- **7-Zip 的 `read_value` 每步约 1.3 s**，因为目录列表要整树枚举。
-  定位缓存（0.4.0 的 B）只覆盖控件定位，不影响 `max_rows` 读行。
-
-## 8. 复现步骤
+## 7. 复现步骤
 
 ```powershell
-# 1. 装 7-Zip（本机走 winget），启动并记下 pid
-winget install --id 7zip.7zip -e
+# 1) 起一个干净的 7-Zip
 Start-Process "C:\Program Files\7-Zip\7zFM.exe"
 
-# 2. 开一个带录制、带原语与 meta 的 MCP 出口
-python -m appport_bridge.mcp_server --primitives --record-file $env:TEMP\7z.json
+# 2) 起 MCP server（expert 档 + 录制）
+.\.venv\Scripts\python.exe -m appport_bridge.mcp_server --primitives `
+  --record-file $env:TEMP\appport_7z_flow.json
 
-# 3. 用 MCP 客户端按 docs/agent-workflow.md 走一遍，产物落盘后：
-appport-bridge validate -a examples\adapters\sevenzip-list.yaml
-appport-bridge run list-files -a examples\adapters\sevenzip-list.yaml --arg "path=C:\" --arg limit=5
+# 3) 用任意 MCP 客户端按第 2 节的顺序调工具；
+#    solidify_from_session 拿到 YAML 后手工插入 press_key 步（第 3.4 节）
+
+# 4) 回放（CLI 也可以）
+appport-bridge run list-files --adapter examples\adapters\sevenzip-list.yaml `
+  --arg "path=D:\Project\appport-bridge" --arg limit=3
 ```
