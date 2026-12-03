@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from typer.testing import CliRunner
 
 from appport_bridge import cli
 from appport_bridge.tools import TOOL_DEFINITIONS
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+#: Deterministic help width. Rich renders no option table at all when the
+#: terminal is very narrow (``COLUMNS=40`` drops ``--window`` entirely), so pin it.
+HELP_ENV = {"COLUMNS": "120"}
+
+
+def plain(text: str) -> str:
+    """Strip ANSI escapes from CLI output.
+
+    Typer turns rich's terminal mode on whenever ``GITHUB_ACTIONS``,
+    ``FORCE_COLOR`` or ``PY_COLORS`` is set (see ``typer/rich_utils.py``'s
+    ``FORCE_TERMINAL``), which is true on every GitHub Actions runner. Rich then
+    styles the option name in pieces -- ``ESC[1m-ESC[0m`` + ``ESC[1m-window ESC[0m``
+    -- so the literal string ``--window`` never appears in the raw output.
+    """
+    return _ANSI.sub("", text)
+
+
+def invoke_help(app, argv):
+    """Invoke ``argv`` with a pinned width and return the result."""
+    return CliRunner().invoke(app, argv, env=dict(HELP_ENV))
 
 
 @pytest.fixture()
@@ -31,20 +55,48 @@ def test_all_tools_exposed_as_subcommands(app):
     assert expected <= registered
 
 
-def test_root_help_lists_commands(app, runner):
-    result = runner.invoke(app, ["--help"])
+def test_root_help_lists_commands(app):
+    result = invoke_help(app, ["--help"])
     assert result.exit_code == 0
+    text = plain(result.output)
     for definition in TOOL_DEFINITIONS:
-        assert _to_kebab(definition["name"]) in result.output
+        assert _to_kebab(definition["name"]) in text
 
 
-def test_subcommand_options_mirror_definitions(app, runner):
+def test_subcommand_options_mirror_definitions(app):
     """每个参数都应渲染成 --kebab-case 选项。"""
     for definition in TOOL_DEFINITIONS:
-        result = runner.invoke(app, [_to_kebab(definition["name"]), "--help"])
+        result = invoke_help(app, [_to_kebab(definition["name"]), "--help"])
         assert result.exit_code == 0
+        text = plain(result.output)
         for param in definition["params"]:
-            assert f"--{param['name'].replace('_', '-')}" in result.output
+            assert f"--{param['name'].replace('_', '-')}" in text
+
+
+def test_help_survives_forced_color(app, monkeypatch):
+    """回归：CI 上 ``GITHUB_ACTIONS=true`` 会让 typer 强制开 rich 终端模式。
+
+    ``typer.rich_utils.FORCE_TERMINAL`` 在**导入时**就由 ``GITHUB_ACTIONS`` /
+    ``FORCE_COLOR`` / ``PY_COLORS`` 决定，所以这里直接把它掰成 True 来复现，
+    而不是指望 invoke 的 env 能改一个已经算好的模块常量。Rich 把选项名拆成
+    多段转义序列（``ESC[1m-ESC[0m`` + ``ESC[1m-window``），裸字符串断言在
+    GitHub Actions 的每个 job 上都会挂。
+    """
+    import typer.rich_utils as rich_utils
+
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", True)
+    result = CliRunner().invoke(
+        app, ["inspect-window", "--help"], env={**HELP_ENV, "GITHUB_ACTIONS": "true"}
+    )
+    assert result.exit_code == 0
+    # 先确认这条路径真的产生了样式，否则测不到东西、下面那条断言会假绿。
+    assert "\x1b[" in result.output
+    assert "--window" not in result.output
+    assert "--window" in plain(result.output)
+
+
+def test_plain_strips_styled_flag_names():
+    assert plain("\x1b[1m-\x1b[0m\x1b[1m-window\x1b[0m") == "--window"
 
 
 def test_success_outputs_unified_json(app, runner, monkeypatch):
