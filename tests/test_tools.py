@@ -19,6 +19,7 @@ EXPECTED_TOOLS = {
     "click_control",
     "set_text",
     "read_value",
+    "press_key",
 }
 
 
@@ -178,3 +179,25 @@ def test_dispatch_wraps_uia_error_as_envelope(fake_config, fake_backend):
     envelope = run_tool("click_control", {"window": "假记事本", "name": "没有这个"}, client=client)
     assert envelope["ok"] is False
     assert envelope["error"]["code"] == "CONTROL_NOT_FOUND"
+
+
+def test_press_key_is_dispatchable_as_a_primitive(fake_config, fake_backend):
+    """press_key 进到原语出口后必须能被 run_tool 正常调度。"""
+    from appport_bridge.uia import UiaClient
+
+    client = UiaClient(fake_config, backend=fake_backend)
+    envelope = run_tool(
+        "press_key", {"window": "假记事本", "keys": "enter", "repeat": 2}, client=client
+    )
+    assert envelope["ok"] is True
+    assert envelope["data"]["normalized"] == "{ENTER}"
+    assert envelope["data"]["repeat"] == 2
+    assert fake_backend.keys_sent == ["{ENTER}", "{ENTER}"]
+
+
+def test_press_key_requires_keys_argument():
+    envelope = run_tool("press_key", {"window": "假记事本"})
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_ARGUMENT"
+    assert "keys" in envelope["error"]["message"]
+

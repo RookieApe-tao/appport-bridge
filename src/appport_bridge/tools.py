@@ -256,6 +256,60 @@ TOOL_DEFINITIONS: list[dict] = [
             },
         ],
     },
+    {
+        "name": "press_key",
+        "description": (
+            "向窗口或控件发送按键（enter、tab、ctrl+s、f5 这类）。语义与 adapter "
+            "里 press_key 动作完全一致，用于「写完后确认」「切换焦点」「提交表单」"
+            "这类没有可点控件的动作。按键永远发给前台窗口，所以会先把目标窗口拉到"
+            "前台——和模拟键入一样会抢焦点。"
+        ),
+        "params": [
+            _WINDOW_PARAM,
+            {
+                "name": "keys",
+                "type": "str",
+                "description": (
+                    "按键组合，如 enter / tab / esc / ctrl+s / alt+f4 / f5；"
+                    "单个字符直接发送，其余走 uiautomation 的 {ENTER} 这类写法"
+                ),
+                "required": True,
+                "default": None,
+            },
+            *_LOCATE_PARAMS,
+            _PID_PARAM,
+            {
+                "name": "repeat",
+                "type": "int",
+                "description": "重复发送次数，默认 1",
+                "required": False,
+                "default": 1,
+            },
+            {
+                "name": "interval_ms",
+                "type": "int",
+                "description": (
+                    "重复之间的间隔毫秒数；0（默认）沿用 [humanize] 的键入延迟"
+                ),
+                "required": False,
+                "default": 0,
+            },
+        ],
+        "returns": {
+            "type": "json",
+            "description": "normalized（规范化后的按键串）、repeat、located_by、method",
+        },
+        "examples": [
+            {
+                "args": {"window": "7-Zip", "keys": "enter"},
+                "result_hint": '{"ok": true, "data": {"method": "keys", "normalized": "{ENTER}"}}',
+            },
+            {
+                "args": {"window": "记事本", "keys": "enter", "repeat": 2},
+                "result_hint": '{"ok": true, "data": {"repeat": 2}}',
+            },
+        ],
+    },
 ]
 
 
@@ -422,12 +476,27 @@ def _impl_read_value(client: UiaClient, args: dict) -> Any:
     )
 
 
+def _impl_press_key(client: UiaClient, args: dict) -> Any:
+    return client.press_key(
+        args["window"],
+        args["keys"],
+        name=args.get("name"),
+        automation_id=args.get("automation_id"),
+        control_type=args.get("control_type"),
+        index=args.get("index", 0),
+        pid=args.get("pid"),
+        repeat=int(args.get("repeat", 1) or 1),
+        interval_ms=int(args.get("interval_ms", 0) or 0),
+    )
+
+
 _IMPLEMENTATIONS = {
     "list_windows": _impl_list_windows,
     "inspect_window": _impl_inspect_window,
     "click_control": _impl_click_control,
     "set_text": _impl_set_text,
     "read_value": _impl_read_value,
+    "press_key": _impl_press_key,
 }
 
 

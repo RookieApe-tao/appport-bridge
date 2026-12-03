@@ -727,3 +727,58 @@ def test_inspect_window_pid_does_not_fall_back_to_prefix_match(
     fake_backend.load_children = lambda node, max_depth=None, max_children=0: None  # type: ignore[method-assign]
     report = client.inspect_window("alpha", pid=21764, max_depth=1)
     assert report["window"]["name"] == "alpha 笔记 - Notepad"
+
+
+# --------------------------------------------------------------------------
+# press_key：现在也是 MCP 原语，repeat / interval_ms 是新增的可观测行为
+# --------------------------------------------------------------------------
+
+
+def test_press_key_sends_the_normalised_chord(client: UiaClient, fake_backend):
+    result = client.press_key(WINDOW, "enter")
+    assert fake_backend.keys_sent == ["{ENTER}"]
+    assert result["normalized"] == "{ENTER}"
+    assert result["repeat"] == 1
+    assert result["method"] == "keys"
+
+
+def test_press_key_repeat_sends_the_chord_n_times(client: UiaClient, fake_backend):
+    result = client.press_key(WINDOW, "tab", repeat=3)
+    assert fake_backend.keys_sent == ["{TAB}", "{TAB}", "{TAB}"]
+    assert result["repeat"] == 3
+
+
+def test_press_key_interval_ms_controls_the_gap(
+    client: UiaClient, fake_backend, monkeypatch
+):
+    """显式给了 interval_ms 就用它，不要再去问 humanize 要延迟。"""
+    slept: list[float] = []
+    monkeypatch.setattr("appport_bridge.uia.time.sleep", slept.append)
+    client.press_key(WINDOW, "down", repeat=3, interval_ms=250)
+    # 三次发送之间各睡一次，共 2 次，且都是 0.25s
+    assert slept == [0.25, 0.25]
+
+
+def test_press_key_zero_interval_falls_back_to_humanize(
+    client: UiaClient, fake_backend, monkeypatch
+):
+    """interval_ms=0 表示沿用 [humanize] 的键入节奏，而不是完全不睡。"""
+    calls: list[int] = []
+    monkeypatch.setattr(
+        client.humanize, "typing_delay", lambda: calls.append(len(calls))
+    )
+    client.press_key(WINDOW, "down", repeat=2)
+    assert calls == [0]
+
+
+def test_press_key_rejects_bad_repeat(client: UiaClient):
+    with pytest.raises(UiaError) as excinfo:
+        client.press_key(WINDOW, "enter", repeat=0)
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+
+
+def test_press_key_rejects_negative_interval(client: UiaClient):
+    with pytest.raises(UiaError) as excinfo:
+        client.press_key(WINDOW, "enter", interval_ms=-1)
+    assert excinfo.value.code == "INVALID_ARGUMENT"
+

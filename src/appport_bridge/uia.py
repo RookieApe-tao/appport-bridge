@@ -1945,12 +1945,25 @@ class UiaClient:
         index: int = 0,
         pid: int | None = None,
         path: list[dict] | None = None,
+        repeat: int = 1,
+        interval_ms: int = 0,
     ) -> dict:
         """Send a key chord (``ctrl+s``, ``enter``) to a window or control.
 
         Key input always goes to the foreground window, so the target is
         brought forward first — same guard as simulated typing.
+
+        ``repeat`` sends the same chord several times (a file dialog that
+        needs three ``tab`` presses, a list that scrolls by ``down``).
+        ``interval_ms`` is the wait between repeats; ``0`` means "use the
+        humanize typing delay", so the rhythm stays consistent with the rest
+        of the run and can still be turned off globally through
+        ``[humanize].enabled``.
         """
+        if repeat < 1:
+            raise UiaError("repeat 必须是 >= 1 的整数", code="INVALID_ARGUMENT")
+        if interval_ms < 0:
+            raise UiaError("interval_ms 不能为负数", code="INVALID_ARGUMENT")
         normalised = normalize_keys(keys)
         root, node, located_by = self._resolve_cached(
             window,
@@ -1972,12 +1985,23 @@ class UiaClient:
                 self._call(lambda: self.backend.focus(node))
             except Exception:  # noqa: BLE001 - focus is best effort
                 pass
-        self._call(lambda: self.backend.send_keys(node, normalised))
+        for round_index in range(repeat):
+            self._call(lambda: self.backend.send_keys(node, normalised))
+            if round_index + 1 >= repeat:
+                break
+            if interval_ms > 0:
+                time.sleep(interval_ms / 1000.0)
+            else:
+                # 没显式给间隔就沿用拟人化配置，和键盘键入同一套节奏；
+                # humanize 关掉时这一步是 no-op，测试里不会多睡。
+                self.humanize.typing_delay()
         self.humanize.sleep_post_click()
         result: dict[str, Any] = {
             "window": root.name,
             "keys": str(keys),
             "normalized": normalised,
+            "repeat": repeat,
+            "interval_ms": interval_ms,
             "located_by": located_by,
             "method": "keys",
         }
