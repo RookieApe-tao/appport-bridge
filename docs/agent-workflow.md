@@ -24,8 +24,13 @@
 | 启动方式 | 你看到的工具 |
 | --- | --- |
 | `appport-bridge-mcp --adapter xxx.yaml` | 只有该 adapter 的语义工具（生产形态） |
+| `appport-bridge-mcp`（两个都不给，默认档） | 5 个 UIA 原语 + 4 个 meta 工具，共 **9 个** |
 | `appport-bridge-mcp --primitives` | 5 个 UIA 原语 + 4 个 meta 工具（**expert 档，探索/录制用这个**） |
 | `... --primitives --record-file <path>` | 同上，且**每次原语调用自动追加进录制 session** |
+
+默认档与 `--primitives` 档的工具集合相同：`include_primitives` 不显式给定时取
+`not adapters`——没有 adapter 就没有语义工具，此时只给原语、不给固化入口，
+等于把「探索→固化」闭环拆掉，所以 meta 工具跟着原语一起默认暴露。
 
 **做适配时必须带 `--primitives --record-file`**：`--record-file` 是 CLI `--record`
 的 MCP 等价物，你不开它就没有录制。
@@ -37,6 +42,11 @@
 - `click_control` — 定位并点击（`coordinates: true` 可强制走坐标）
 - `set_text` — 写文本（`mode: auto|value`，auto 先试 ValuePattern，失败降级模拟输入）
 - `read_value` — 读值（`snapshot: true` 读整窗文本；`max_rows: N` 按行读列表容器）
+
+五个原语的参数是 `window` / `pid` / `name` / `automation_id` / `control_type` / `index` /
+`path`，**没有 `class_name`**（`class_name` 只存在于 adapter 的 `locate` 里）。传了会被
+拒：`INVALID_ARGUMENT: 未知参数: class_name`。找不到控件时用 `inspect_window` 看类名，
+固化成 adapter 时再把 `class_name` 写进 `locate`。
 
 meta：
 
@@ -213,6 +223,19 @@ run_adapter_tool(yaml_text="<yaml>", tool="list_files", arguments_json="{\"path\
 | `SESSION_NOT_FOUND` / `SESSION_INVALID` | session 文件不存在/坏了 | 检查 `--record-file` 路径；不要手改坏 JSON |
 | `INTERNAL_ERROR` | 未预期异常 | 把 message 原文回报；通常是后端 COM 层的偶发错误，重试一次往往就好 |
 
+### 没有报错、结果却不对（最危险的一类）
+
+上面的错误码都是"失败了"。更麻烦的是**动作成功了、界面却没按你想的变**：7-Zip 点地址栏
+下拉箭头（`automation_id: DropDown`，name 恰好叫"打开"）返回 `ok: true`，第 3 步也照样
+读到一堆真实文件名——只不过那是**当前目录**的，不是你要去的目录。
+
+这类假阳性的判别方法只有一条：**传一个与当前状态不同的参数，再核对返回内容本身**。
+比如当前停在 `C:\Windows\System32`，就用 `path=C:\Users` 跑一遍，看返回的第一行是不是
+`Users` 目录该有的东西。光看 `ok` 和 `row_count` 会被骗。
+
+由此引申：如果某个"导航/切换/提交"动作之后**没有任何可观测状态变化**，先怀疑它没生效，
+别急着固化。
+
 ## 6. 三个容易踩的语义
 
 ### `max_rows`：按行读列表
@@ -258,10 +281,16 @@ run_adapter_tool(yaml_text="<yaml>", tool="list_files", arguments_json="{\"path\
    要用 `window_title_contains` 再区分。
 6. **窗口标题会变**：把它写进 `target` 时用稳定片段，不要用完整标题（完整标题含文件名/查询词）。
    标题完全没法用时，改用 `window_class`（7-Zip 的 `7-Zip::FM` 就是这种，与标题无关）。
-7. **没有 `press_key` 原语**：出口只暴露 5 个原语，`press_key` 只在 adapter 动作和
-   `UiaClient` 里。所以「地址栏敲完回车」这种操作，在录制阶段要么点对应的按钮
-   （7-Zip 是「打开」），要么在写 YAML 时手加 `press_key` 步。别在录制阶段找个不存在的
-   工具硬凑。
+7. **没有 `press_key` 原语**：MCP 出口只暴露 5 个原语（`list_windows` / `inspect_window` /
+   `click_control` / `set_text` / `read_value`），`press_key` **是 adapter 引擎支持的动作**
+   （`solidify.py` 的 `ACTIONS` 里有它，`uia.py` 的 `press_key()` 也实现了），但**不是 MCP
+   原语工具**，所以录制阶段录不到它。要按回车（比如地址栏敲完路径确认）有两条路：
+   - 在写 YAML 时手加一步 `action: press_key` + `keys: enter`（7-Zip 示例就是这样做）；
+   - 或者换成点某个真的会导航的按钮——**但先验证它真的导航了**。
+   7-Zip 这里有个坑：地址栏 ComboBox 的「打开」按钮（`automation_id: DropDown`）只是下拉箭头，
+   点它只会展开历史列表，不会导航，第 3 步照样读到当前目录的行，于是 `ok: true` 把失败掩盖掉。
+   验收用 `path=C:\Users` 实测返回的是 `C:\Windows\System32` 的内容——这类"安静地做错事"
+   只能靠**同时传一个与当前视图不同的参数**并核对返回内容来发现。
 
 ## 8. 一份可照抄的检查清单
 

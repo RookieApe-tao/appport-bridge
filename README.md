@@ -104,10 +104,10 @@ appport-bridge-mcp --adapter adapters\notepad.yaml
 此时 `PYTHONPATH` 可省略，`--adapter` 建议仍写绝对路径（MCP 客户端的工作目录不固定）。
 
 - **有 `--adapter`**：只暴露语义工具（记事本 = `write_note` / `read_note` / `clear_note`）。
-- **加 `--primitives`**：语义工具 + 5 个原语工具一起暴露，方便调试。
-- **不给 `--adapter`**：只暴露 5 个原语 `list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value`。
+- **加 `--primitives`**：语义工具 + 5 个原语工具 + 4 个 meta 工具一起暴露，方便调试。
+- **两个都不给（默认档）**：暴露 5 个原语 `list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value` **加** 4 个 meta 工具，共 9 个——纯语义出口是「有 adapter」那一档的待遇，没有 adapter 时只给原语等于连固化入口都不给。
 
-`--primitives` 还会带出 4 个 **meta 工具**，让模型可以只靠 MCP 走完「探索 → 固化」闭环：
+`--primitives` 会带出 4 个 **meta 工具**，让模型可以只靠 MCP 走完「探索 → 固化」闭环：
 `read_session`（分页读 record session）、`solidify_from_session`（session → adapter YAML 文本）、
 `validate_adapter`（校验 YAML 文本）、`run_adapter_tool`（就地回放 YAML 文本）。
 配合 `--record-file <路径>` 使用（**必须与 `--primitives` 一起给**），所有原语调用会自动
@@ -211,14 +211,16 @@ adapter 见 [`examples/adapters/everything-search.yaml`](examples/adapters/every
 
 这个例子还顺带暴露了一个通用问题：Everything 的窗口标题跟着搜索词走，第 1 步写完词标题就变了，第 2 步按旧标题定位会失配。固化的执行器因此采用**步级懒重解析**——正常路径不额外开销，撞到 `WINDOW_NOT_FOUND` 才按 target 重新解析该步（再不行按旧 pid 收敛），并在 `steps[]` 里标 `window_reresolved: true`。另存为、切标签页这类会改标题的软件同理，细节见 [docs/everything-search.md 第 10 节](docs/everything-search.md)。
 
-第三个例子是 **7-Zip**，也是唯一一个"模型自己产出"的：只通过 MCP 出口（`--primitives --record-file`）加一份 [docs/agent-workflow.md](docs/agent-workflow.md)，从零探索把「浏览目录」固化成 `list_files(path, limit)`——三步（地址栏写路径 → 点「打开」→ 按行读列表），三个选择器全是 `automation_id`：
+第三个例子是 **7-Zip**，也是唯一一个"模型自己产出"的：只通过 MCP 出口（`--primitives --record-file`）加一份 [docs/agent-workflow.md](docs/agent-workflow.md)，从零探索把「浏览目录」固化成 `list_files(path, limit)`——三步（地址栏写路径 → **回车确认** → 按行读列表），三个选择器全是 `automation_id`：
+
+> `press_key` 是 adapter 引擎支持的**动作**，但不在 MCP 原语出口里（出口只有那 5 个原语），所以录制阶段录不到它，第 2 步是固化成 YAML 时手工补的。这一条也写进了 [docs/agent-workflow.md](docs/agent-workflow.md) §7。
 
 ```powershell
 appport-bridge run list-files --adapter examples\adapters\sevenzip-list.yaml `
   --arg "path=D:\Project\appport-bridge" --arg limit=3
 ```
 
-adapter 见 [`examples/adapters/sevenzip-list.yaml`](examples/adapters/sevenzip-list.yaml)，完整过程（含三次真机踩坑与两处由此修掉的产品缺陷）见 [docs/agent-e2e.md](docs/agent-e2e.md)。
+adapter 见 [`examples/adapters/sevenzip-list.yaml`](examples/adapters/sevenzip-list.yaml)，完整过程（含真机踩坑、**点地址栏下拉箭头只会展开历史列表而不会导航**这个假阳性、以及由此修掉的产品缺陷）见 [docs/agent-e2e.md](docs/agent-e2e.md)。
 
 ### 5. 真机演示
 
