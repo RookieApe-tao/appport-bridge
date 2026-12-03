@@ -1,6 +1,8 @@
 # appport-bridge
 
 [![CI](https://github.com/RookieApe-tao/appport-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/RookieApe-tao/appport-bridge/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/appport-bridge.svg)](https://pypi.org/project/appport-bridge/)
+[![Python versions](https://img.shields.io/pypi/pyversions/appport-bridge.svg)](https://pypi.org/project/appport-bridge/)
 
 给没有 API 的 Windows 桌面软件开一个 **MCP 端口** —— 让 AI agent 通过 MCP 工具直接驱动它们。
 
@@ -41,6 +43,16 @@
 
 需要 Windows 10/11 与 Python 3.11+。
 
+正式安装（从 PyPI）：
+
+```powershell
+pip install appport-bridge
+```
+
+想要 `uiautomation` 作为备选后端：`pip install "appport-bridge[uiautomation]"`。
+
+开发模式（在仓库里改代码、跑测试）：
+
 ```powershell
 git clone https://github.com/RookieApe-tao/appport-bridge.git
 cd appport-bridge
@@ -53,8 +65,6 @@ python -m venv .venv
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
-
-想要 `uiautomation` 作为备选后端：`pip install -e ".[uiautomation]"`。
 
 ## 快速开始
 
