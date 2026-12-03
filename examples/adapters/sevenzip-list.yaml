@@ -1,20 +1,22 @@
-# 由 appport-bridge 录制器自动生成（capture 模式）。
-# 跑 `appport-bridge validate -a <本文件>` 校验，`appport-bridge run <工具名> -a <本文件>` 回放。
+# 由 appport-bridge 录制器生成，第 2 步（回车确认）为手工补充：
+# `press_key` 是 adapter 引擎支持的**动作**，但不在 MCP 原语出口里，
+# 所以录制阶段录不到它，只能在 YAML 里写死一步。
+# 跑 `appport-bridge validate -a <本文件>` 校验，`appport-bridge run list-files -a <本文件>` 回放。
 
 adapter:
   name: sevenzip
   version: 1.0
-  description: "7-Zip 文件浏览：把路径写进地址栏、点「打开」、读回文件列表"
+  description: "7-Zip 文件浏览：把路径写进地址栏、回车确认、读回文件列表"
   target:
     window_class: "7-Zip::FM"
 
 tools:
   - name: list_files
-    description: "7-Zip 文件浏览：把路径写进地址栏、点「打开」、读回文件列表"
+    description: "7-Zip 文件浏览：把路径写进地址栏、回车确认、读回文件列表"
     params:
       - name: path
         type: str
-        description: 第 1 步写入的文本
+        description: 第 1 步写入地址栏的路径
         required: true
         default: null
       - name: limit
@@ -38,17 +40,20 @@ tools:
             - {control_type: ComboBox, index: 0}
             - {control_type: Edit, index: 0}
         text: "{{path}}"
-      - action: click
+      # 地址栏 ComboBox 的「打开」按钮（automation_id: DropDown）只是下拉箭头，
+      # 点它最多展开历史列表，不会导航——必须回车。
+      - action: press_key
         locate:
-          automation_id: DropDown
-          control_type: Button
-          name: 打开
+          automation_id: "1003"
+          control_type: Edit
+          class_name: Edit
           path:
             - {control_type: Pane, index: 0}
             - {control_type: Pane, index: 0}
             - {control_type: Pane, index: 0}
             - {control_type: ComboBox, index: 0}
-            - {control_type: Button, index: 0}
+            - {control_type: Edit, index: 0}
+        keys: enter
       - action: read_value
         locate:
           automation_id: "1001"

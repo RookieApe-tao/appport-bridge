@@ -168,6 +168,166 @@ def test_shipped_adapters_are_valid():
     assert names == {"notepad", "calculator"}
 
 
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "adapters"
+
+
+def test_shipped_examples_are_valid():
+    """examples/ 下随仓库发布的 adapter 也要能过校验（不只是 adapters/）。"""
+    paths = sorted(EXAMPLES.glob("*.yaml"))
+    assert paths, "examples/adapters 里应该有示例"
+    report = validate_adapter(load_adapters(paths))
+    assert report["ok"] is True, report
+
+
+def test_sevenzip_adapter_does_not_click_the_dropdown():
+    """回归：7-Zip 的「打开」按钮是地址栏 ComboBox 的下拉箭头，点它不会导航。
+
+    这个坑的可怕之处在于它**不会报错**：点了下拉箭头，7-Zip 只是展开历史
+    列表、停在原地，第 3 步照样读得到「当前目录」的行，于是 ``ok: true``
+    掩盖了「根本没去目标目录」。验收就是这么抓到的——同一份 adapter 传
+    ``path=C:\\Users`` 却返回了 ``C:\\Windows\\System32`` 的内容。
+
+    真正能导航的是在地址栏里敲回车，那是 ``press_key`` 动作。这里把
+    「不许点 DropDown」钉成测试：以后谁把这一步改回去、或者从录制结果
+    重新生成 YAML 时把 auto_id 换回 DropDown，立刻红。
+    """
+    adapter = load_adapter(EXAMPLES / "sevenzip-list.yaml")
+    tool = adapter.tool("list_files")
+    steps = tool["steps"]
+
+    # 1) 没有任何一步点击 automation_id=DropDown 的按钮。
+    for step in steps:
+        locate = step.get("locate") or {}
+        if step["action"] in {"click", "click_control"}:
+            assert str(locate.get("automation_id") or "") != "DropDown", (
+                "7-Zip 的 DropDown 是地址栏下拉箭头，点它不会导航；"
+                "请改用 press_key 回车"
+            )
+
+    # 2) 导航靠的是「写地址栏 → 回车」这一对，且回车落在地址栏那个 Edit 上。
+    actions = [step["action"] for step in steps]
+    assert "press_key" in actions, "7-Zip 的目录导航依赖 press_key 回车"
+    key_step = next(s for s in steps if s["action"] == "press_key")
+    assert key_step["keys"].strip().lower() in {"enter", "return"}
+    assert str(key_step["locate"].get("automation_id") or "") == "1003"
+    assert str(key_step["locate"].get("control_type") or "").lower() == "edit"
+
+    # 3) 顺序必须是 写 → 回车 → 读，否则回车之后马上读会读到上一个目录。
+    assert actions.index("press_key") == actions.index("set_text") + 1
+    assert actions.index("read_value") == actions.index("press_key") + 1
+
+
+def test_sevenzip_adapter_navigates_in_a_fake_scenario(fake_config):
+    """把「点下拉箭头不导航、回车才导航」做成 fake 场景，验证 adapter 自身写对。
+
+    假的 7-Zip：地址栏 Edit（automation_id=1003）接 set_value 写值；DropDown
+    按钮（automation_id=DropDown）被点击时**什么都不做**（这正是真实行为，
+    也是当初那个静默 bug 的来源）；``press_key("{ENTER}")`` 才把窗口标题和
+    文件列表切到地址栏里的目录。
+    """
+    from appport_bridge.uia import ControlNode, Rect, UiaClient
+
+    ZIP_PID = 8888
+    FOLDERS = {
+        "C:\\": ["$Recycle.Bin", "Windows"],
+        "C:\\Windows": [".soft", "appcompat"],
+        "C:\\Program Files\\7-Zip": ["Lang", "7-zip.chm"],
+    }
+
+    class FakeSevenZip(FakeBackend):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.title = "C:\\"
+            self.address = ""
+
+        def list_windows(self):
+            self.list_windows_calls += 1
+            return [
+                ControlNode(
+                    control_type="Window",
+                    name=self.title,
+                    class_name="7-Zip::FM",
+                    rect=Rect(0, 0, 1000, 800),
+                    handle=FakeWindowHandle("fake-7z", ZIP_PID),
+                )
+            ]
+
+        def load_children(self, node, *, max_depth: int, max_children: int = 0) -> None:
+            self.load_calls.append((node.name, max_depth, max_children))
+            if max_depth <= 0 or node.class_name != "7-Zip::FM":
+                return
+            address = ControlNode(
+                control_type="Edit",
+                name="",
+                automation_id="1003",
+                class_name="Edit",
+                rect=Rect(10, 10, 400, 40),
+                handle="fake-address",
+            )
+            dropdown = ControlNode(
+                control_type="Button",
+                name="打开",
+                automation_id="DropDown",
+                class_name="Button",
+                rect=Rect(405, 10, 424, 37),
+                handle="fake-dropdown",
+            )
+            rows = [
+                ControlNode(
+                    control_type="ListItem",
+                    name=name,
+                    rect=Rect(0, 100 + i * 20, 1000, 120 + i * 20),
+                    handle=f"row-{i}",
+                    children=[
+                        ControlNode(
+                            control_type="Text",
+                            name=name,
+                            rect=Rect(5, 100 + i * 20, 400, 120 + i * 20),
+                            handle=f"cell-{i}",
+                        )
+                    ],
+                )
+                for i, name in enumerate(FOLDERS.get(self.title, []))
+            ]
+            listing = ControlNode(
+                control_type="List",
+                name="",
+                automation_id="1001",
+                class_name="SysListView32",
+                rect=Rect(0, 90, 1000, 780),
+                handle="fake-list",
+                children=rows,
+            )
+            node.children = [address, dropdown, listing]
+
+        def set_value(self, node, text: str) -> bool:
+            if node.automation_id == "1003":
+                self.address = text
+                return True
+            return super().set_value(node, text)
+
+        def send_keys(self, node, keys: str) -> None:
+            self.keys_sent.append(keys)
+            if keys == "{ENTER}" and node.automation_id == "1003":
+                self.title = self.address.rstrip("\\") or self.address
+
+    backend = FakeSevenZip(fake_config)
+    client = UiaClient(fake_config, backend=backend)
+    runner = AdapterRunner(
+        client, load_adapter(EXAMPLES / "sevenzip-list.yaml"), sleep=lambda _s: None
+    )
+
+    envelope = runner.run("list_files", {"path": "C:\\Program Files\\7-Zip", "limit": 3})
+
+    assert envelope["ok"] is True, envelope
+    result = envelope["data"]["result"]
+    assert result["window"] == "C:\\Program Files\\7-Zip"
+    assert [row[0] for row in result["rows"]] == ["Lang", "7-zip.chm"]
+    # 关键：真正按下的是回车，而且没有被下拉箭头骗过去。
+    assert backend.keys_sent == ["{ENTER}"]
+    assert all(s.automation_id != "DropDown" for s in backend.clicked)
+
+
 # -- 投影 ------------------------------------------------------------------
 
 
