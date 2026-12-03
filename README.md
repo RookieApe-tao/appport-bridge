@@ -107,6 +107,19 @@ appport-bridge-mcp --adapter adapters\notepad.yaml
 - **加 `--primitives`**：语义工具 + 5 个原语工具一起暴露，方便调试。
 - **不给 `--adapter`**：只暴露 5 个原语 `list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value`。
 
+`--primitives` 还会带出 4 个 **meta 工具**，让模型可以只靠 MCP 走完「探索 → 固化」闭环：
+`read_session`（分页读 record session）、`solidify_from_session`（session → adapter YAML 文本）、
+`validate_adapter`（校验 YAML 文本）、`run_adapter_tool`（就地回放 YAML 文本）。
+配合 `--record-file <路径>` 使用（**必须与 `--primitives` 一起给**），所有原语调用会自动
+追加进同一个 session 格式，模型探索完直接 `solidify_from_session` 就能拿到 adapter：
+
+```powershell
+python -m appport_bridge.mcp_server --primitives --record-file $env:TEMP\probe.json
+```
+
+给 AI 用的完整操作手册（可直接当系统提示词）：[docs/agent-workflow.md](docs/agent-workflow.md)；
+一份真机端到端实测记录（模型独立为 7-Zip 产出 `list_files`）见 [docs/agent-e2e.md](docs/agent-e2e.md)。
+
 `inputSchema` 完全由 ToolDefinition 生成，未声明的参数会被拒绝（`INVALID_ARGUMENT`）。
 
 ### 3. CLI 出口
@@ -198,6 +211,15 @@ adapter 见 [`examples/adapters/everything-search.yaml`](examples/adapters/every
 
 这个例子还顺带暴露了一个通用问题：Everything 的窗口标题跟着搜索词走，第 1 步写完词标题就变了，第 2 步按旧标题定位会失配。固化的执行器因此采用**步级懒重解析**——正常路径不额外开销，撞到 `WINDOW_NOT_FOUND` 才按 target 重新解析该步（再不行按旧 pid 收敛），并在 `steps[]` 里标 `window_reresolved: true`。另存为、切标签页这类会改标题的软件同理，细节见 [docs/everything-search.md 第 10 节](docs/everything-search.md)。
 
+第三个例子是 **7-Zip**，也是唯一一个"模型自己产出"的：只通过 MCP 出口（`--primitives --record-file`）加一份 [docs/agent-workflow.md](docs/agent-workflow.md)，从零探索把「浏览目录」固化成 `list_files(path, limit)`——三步（地址栏写路径 → 点「打开」→ 按行读列表），三个选择器全是 `automation_id`：
+
+```powershell
+appport-bridge run list-files --adapter examples\adapters\sevenzip-list.yaml `
+  --arg "path=D:\Project\appport-bridge" --arg limit=3
+```
+
+adapter 见 [`examples/adapters/sevenzip-list.yaml`](examples/adapters/sevenzip-list.yaml)，完整过程（含三次真机踩坑与两处由此修掉的产品缺陷）见 [docs/agent-e2e.md](docs/agent-e2e.md)。
+
 ### 5. 真机演示
 
 ```powershell
@@ -232,6 +254,14 @@ adapter 见 [`examples/adapters/everything-search.yaml`](examples/adapters/every
 | `locate` | `search_depth` | 8 | **定位**用搜索深度（与展示深度分开） |
 | | `priority` | `["automation_id", "name"]` | 定位字段优先级 |
 | `tree` | `max_children` | 100 | 单节点最多取多少个子节点，`0` 为不限制 |
+| `cache` | `enabled` | true | 定位缓存开关，`false` 回到每次重走控件树 |
+| | `ttl_ms` | 5000 | 缓存条目寿命，`0` 为不过期 |
+| | `max_entries` | 256 | 控件条目上限（LRU），`0` 关闭缓存 |
+
+`cache` 段是 0.4.0 加的定位缓存：同一窗口重复定位从 ~180 ms 降到 ~3 ms。
+它**只加速、不改变语义**——命中后先做一次廉价的活体校验（`runtime_id` + 进程 + 四个身份字段），
+任何一项对不上就丢条目回退全量枚举，所以不会点到已经消失或换了身份的控件。
+详见 [docs/adapter-guide.md](docs/adapter-guide.md) 的定位一节。
 
 `tree.max_children` 是为"大结果集窗口"准备的：Everything 会把 9000+ 个搜索结果当成 UIA 子项暴露，全量枚举一次就超过 `com_timeout_ms`。设上限后按需取前 N 个，被裁剪的节点在快照里标 `truncated: true`——裁剪是可见的，不会把"没走到那么深"伪装成"没有这个控件"。
 

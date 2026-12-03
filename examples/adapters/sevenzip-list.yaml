@@ -1,0 +1,60 @@
+# 由 appport-bridge 录制器自动生成（capture 模式）。
+# 跑 `appport-bridge validate -a <本文件>` 校验，`appport-bridge run <工具名> -a <本文件>` 回放。
+
+adapter:
+  name: sevenzip
+  version: 1.0
+  description: "7-Zip 文件浏览：把路径写进地址栏、点「打开」、读回文件列表"
+  target:
+    window_class: "7-Zip::FM"
+
+tools:
+  - name: list_files
+    description: "7-Zip 文件浏览：把路径写进地址栏、点「打开」、读回文件列表"
+    params:
+      - name: path
+        type: str
+        description: 第 1 步写入的文本
+        required: true
+        default: null
+      - name: limit
+        type: int
+        description: 第 3 步最多读取的行数
+        required: false
+        default: 8
+    returns:
+      type: json
+      description: 最后一步的返回值
+    steps:
+      - action: set_text
+        locate:
+          automation_id: "1003"
+          control_type: Edit
+          class_name: Edit
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: Pane, index: 0}
+            - {control_type: Pane, index: 0}
+            - {control_type: ComboBox, index: 0}
+            - {control_type: Edit, index: 0}
+        text: "{{path}}"
+      - action: click
+        locate:
+          automation_id: DropDown
+          control_type: Button
+          name: 打开
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: Pane, index: 0}
+            - {control_type: Pane, index: 0}
+            - {control_type: ComboBox, index: 0}
+            - {control_type: Button, index: 0}
+      - action: read_value
+        locate:
+          automation_id: "1001"
+          control_type: List
+          class_name: SysListView32
+          path:
+            - {control_type: Pane, index: 0}
+            - {control_type: List, index: 0}
+        max_rows: "{{limit}}"
