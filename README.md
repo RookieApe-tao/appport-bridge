@@ -1,5 +1,7 @@
 # appport-bridge
 
+[![CI](https://github.com/RookieApe-tao/appport-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/RookieApe-tao/appport-bridge/actions/workflows/ci.yml)
+
 给没有 API 的 Windows 桌面软件开一个 **MCP 端口** —— 让 AI agent 通过 MCP 工具直接驱动它们。
 
 业务模式：开源内核 + 企业特性。姊妹项目 [appport-sdk](https://github.com/RookieApe-tao/appport-sdk) 是对应的 SDK：用 Python 定义一次工具，同时得到 MCP server 和 CLI。
