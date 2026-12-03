@@ -24,8 +24,8 @@
 | 启动方式 | 你看到的工具 |
 | --- | --- |
 | `appport-bridge-mcp --adapter xxx.yaml` | 只有该 adapter 的语义工具（生产形态） |
-| `appport-bridge-mcp`（两个都不给，默认档） | 5 个 UIA 原语 + 4 个 meta 工具，共 **9 个** |
-| `appport-bridge-mcp --primitives` | 5 个 UIA 原语 + 4 个 meta 工具（**expert 档，探索/录制用这个**） |
+| `appport-bridge-mcp`（两个都不给，默认档） | 6 个 UIA 原语 + 4 个 meta 工具，共 **10 个** |
+| `appport-bridge-mcp --primitives` | 6 个 UIA 原语 + 4 个 meta 工具（**expert 档，探索/录制用这个**） |
 | `... --primitives --record-file <path>` | 同上，且**每次原语调用自动追加进录制 session** |
 
 默认档与 `--primitives` 档的工具集合相同：`include_primitives` 不显式给定时取
@@ -42,8 +42,9 @@
 - `click_control` — 定位并点击（`coordinates: true` 可强制走坐标）
 - `set_text` — 写文本（`mode: auto|value`，auto 先试 ValuePattern，失败降级模拟输入）
 - `read_value` — 读值（`snapshot: true` 读整窗文本；`max_rows: N` 按行读列表容器）
+- `press_key` — 发按键（`keys: enter|tab|ctrl+s`，`repeat` 重复次数，`interval_ms` 间隔；语义与 adapter 的 `press_key` 动作完全一致）
 
-五个原语的参数是 `window` / `pid` / `name` / `automation_id` / `control_type` / `index` /
+六个原语的参数是 `window` / `pid` / `name` / `automation_id` / `control_type` / `index` /
 `path`，**没有 `class_name`**（`class_name` 只存在于 adapter 的 `locate` 里）。传了会被
 拒：`INVALID_ARGUMENT: 未知参数: class_name`。找不到控件时用 `inspect_window` 看类名，
 固化成 adapter 时再把 `class_name` 写进 `locate`。
@@ -281,13 +282,13 @@ run_adapter_tool(yaml_text="<yaml>", tool="list_files", arguments_json="{\"path\
    要用 `window_title_contains` 再区分。
 6. **窗口标题会变**：把它写进 `target` 时用稳定片段，不要用完整标题（完整标题含文件名/查询词）。
    标题完全没法用时，改用 `window_class`（7-Zip 的 `7-Zip::FM` 就是这种，与标题无关）。
-7. **没有 `press_key` 原语**：MCP 出口只暴露 5 个原语（`list_windows` / `inspect_window` /
-   `click_control` / `set_text` / `read_value`），`press_key` **是 adapter 引擎支持的动作**
-   （`solidify.py` 的 `ACTIONS` 里有它，`uia.py` 的 `press_key()` 也实现了），但**不是 MCP
-   原语工具**，所以录制阶段录不到它。要按回车（比如地址栏敲完路径确认）有两条路：
-   - 在写 YAML 时手加一步 `action: press_key` + `keys: enter`（7-Zip 示例就是这样做）；
-   - 或者换成点某个真的会导航的按钮——**但先验证它真的导航了**。
-   7-Zip 这里有个坑：地址栏 ComboBox 的「打开」按钮（`automation_id: DropDown`）只是下拉箭头，
+7. **`press_key` 从 0.5.0 起是原语**：MCP 出口现在有 6 个原语（`list_windows` /
+   `inspect_window` / `click_control` / `set_text` / `read_value` / `press_key`），
+   探索时可以直接敲回车、tab、`ctrl+s`，语义与 adapter 的 `press_key` 动作完全一致，
+   所以「地址栏写路径 → 回车确认」这类流程现在能一路录到固化，不用手改 YAML。
+   但**录制器仍然录不到"自然键入"**：它记录的是原语调用，你自己在键盘上敲的字不会进
+   session；要进 session 的每一次键入都必须经由 `set_text` / `press_key` 这类原语调用。
+   7-Zip 这里还有另一个坑：地址栏 ComboBox 的「打开」按钮（`automation_id: DropDown`）只是下拉箭头，
    点它只会展开历史列表，不会导航，第 3 步照样读到当前目录的行，于是 `ok: true` 把失败掩盖掉。
    验收用 `path=C:\Users` 实测返回的是 `C:\Windows\System32` 的内容——这类"安静地做错事"
    只能靠**同时传一个与当前视图不同的参数**并核对返回内容来发现。

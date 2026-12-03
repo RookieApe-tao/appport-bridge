@@ -60,6 +60,6 @@ appport-bridge -V
 ## 4. 打 tag
 
 ```powershell
-git tag -a v0.4.0 -m "..."      # annotated，说明这一版的要点
-git push origin v0.4.0
+git tag -a v0.5.0 -m "..."      # annotated，说明这一版的要点（tag 名须与 pyproject 版本一致）
+git push origin v0.5.0
 ```

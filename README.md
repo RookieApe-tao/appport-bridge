@@ -114,8 +114,8 @@ appport-bridge-mcp --adapter adapters\notepad.yaml
 此时 `PYTHONPATH` 可省略，`--adapter` 建议仍写绝对路径（MCP 客户端的工作目录不固定）。
 
 - **有 `--adapter`**：只暴露语义工具（记事本 = `write_note` / `read_note` / `clear_note`）。
-- **加 `--primitives`**：语义工具 + 5 个原语工具 + 4 个 meta 工具一起暴露，方便调试。
-- **两个都不给（默认档）**：暴露 5 个原语 `list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value` **加** 4 个 meta 工具，共 9 个——纯语义出口是「有 adapter」那一档的待遇，没有 adapter 时只给原语等于连固化入口都不给。
+- **加 `--primitives`**：语义工具 + 6 个原语工具 + 4 个 meta 工具一起暴露，方便调试。
+- **两个都不给（默认档）**：暴露 6 个原语 `list_windows`、`inspect_window`、`click_control`、`set_text`、`read_value`、`press_key` **加** 4 个 meta 工具，共 10 个——纯语义出口是「有 adapter」那一档的待遇，没有 adapter 时只给原语等于连固化入口都不给。
 
 `--primitives` 会带出 4 个 **meta 工具**，让模型可以只靠 MCP 走完「探索 → 固化」闭环：
 `read_session`（分页读 record session）、`solidify_from_session`（session → adapter YAML 文本）、
@@ -223,7 +223,7 @@ adapter 见 [`examples/adapters/everything-search.yaml`](examples/adapters/every
 
 第三个例子是 **7-Zip**，也是唯一一个"模型自己产出"的：只通过 MCP 出口（`--primitives --record-file`）加一份 [docs/agent-workflow.md](docs/agent-workflow.md)，从零探索把「浏览目录」固化成 `list_files(path, limit)`——三步（地址栏写路径 → **回车确认** → 按行读列表），三个选择器全是 `automation_id`：
 
-> `press_key` 是 adapter 引擎支持的**动作**，但不在 MCP 原语出口里（出口只有那 5 个原语），所以录制阶段录不到它，第 2 步是固化成 YAML 时手工补的。这一条也写进了 [docs/agent-workflow.md](docs/agent-workflow.md) §7。
+> 这个例子写于 0.4.0：当时 MCP 出口没有键盘原语，「回车确认」这一步是固化成 YAML 时手工补的。0.5.0 起 `press_key` 已经是原语，录制阶段能直接录到它，同样的流程不再需要手改 YAML——`examples/adapters/sevenzip-list.yaml` 里那一步现在只是历史产物，依然有效。相关说明见 [docs/agent-workflow.md](docs/agent-workflow.md) §7.7。
 
 ```powershell
 appport-bridge run list-files --adapter examples\adapters\sevenzip-list.yaml `

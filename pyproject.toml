@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "appport-bridge"
-version = "0.4.0"
+version = "0.5.0"
 description = "给没有 API 的 Windows 桌面软件开一个 MCP 端口：UIA → ToolDefinition → MCP/CLI 双出口"
 readme = "README.md"
 requires-python = ">=3.11"

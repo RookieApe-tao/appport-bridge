@@ -251,7 +251,8 @@ def _validate(
         ...,
         "--adapter",
         "-a",
-        help="adapter 文件路径（.yaml/.yml/.json），可重复",
+        help="adapter 文件路径（.yaml/.yml/.json），可重复；"
+        "adapter 用 --adapter/-a 传入，没有位置参数形式",
     ),
 ) -> None:
     """校验 adapter 文件结构并打印每个语义工具的参数与步骤摘要。"""
