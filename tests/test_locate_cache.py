@@ -138,11 +138,16 @@ def test_target_that_is_the_window_itself_is_not_cached(client: UiaClient, fake_
 
 
 def test_read_value_with_max_rows_bypasses_the_cache(client: UiaClient, fake_backend):
-    """rows 依赖已物化的 children，命中缓存会把 rows 读成空。"""
-    client.set_text(WINDOW, "a", automation_id="SaveButton")
-    before = _loads(fake_backend)
+    """rows 依赖已物化的 children，命中缓存会把 rows 读成空。
+
+    先做一次**不按行**的读值把这个选择器塞进缓存（同样的 require=False 键），
+    再按行读——这样才能真正验证「max_rows>0 时绕过缓存」这条分支；否则键里
+    的 require 差异会让它恰好在读值时是个缓存未命中，测不出绕过逻辑被拆坏。
+    """
+    client.read_value(WINDOW, automation_id="SaveButton")
+    assert _loads(fake_backend) == 1
     client.read_value(WINDOW, automation_id="SaveButton", max_rows=5)
-    assert _loads(fake_backend) > before, "max_rows>0 必须走全量枚举"
+    assert _loads(fake_backend) == 2, "max_rows>0 必须走全量枚举，不能命中缓存"
 
 
 def test_read_value_snapshot_bypasses_the_cache(client: UiaClient, fake_backend):
@@ -303,4 +308,35 @@ def test_cached_entry_without_runtime_id_is_rejected(client: UiaClient, fake_bac
         created=entry.created,
     )
     assert client._probe_matches(empty) is False
+
+
+def test_empty_runtime_id_on_both_sides_is_still_rejected(
+    client: UiaClient, fake_backend
+):
+    """探活和条目都拿不到 runtime id 时，绝不能因为「两个空元组相等」就放行。
+
+    只比 ``runtime_id == entry.node_runtime_id`` 的话，两侧都是 ``()`` 会判等，
+    接着比四个身份字段又恰好一致（同一个控件），于是脏条目被当成命中。
+    这条用 ``probe_drift`` 让探活也返回空 runtime id 来钉住那个空值守卫。
+    """
+    from appport_bridge.uia import _CachedLocate
+
+    client.set_text(WINDOW, "a", automation_id="SaveButton")
+    entry = next(iter(client._locate_cache._entries.values()))
+    empty = _CachedLocate(
+        root=entry.root,
+        node=entry.node,
+        located_by=entry.located_by,
+        root_runtime_id=(),
+        node_runtime_id=(),
+        node_pid=entry.node_pid,
+        node_name=entry.node_name,
+        node_automation_id=entry.node_automation_id,
+        node_control_type=entry.node_control_type,
+        node_class_name=entry.node_class_name,
+        created=entry.created,
+    )
+    # 探活也拿不到 runtime id：两侧都是空元组。
+    fake_backend.probe_drift["fake-save"] = {"runtime_id": []}
+    assert client._probe_matches(empty) is False, "两侧都没有 runtime id 不能判等通过"
 
