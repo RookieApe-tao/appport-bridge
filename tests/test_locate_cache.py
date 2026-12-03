@@ -231,3 +231,76 @@ def test_window_cache_is_dropped_when_probe_fails(client: UiaClient, fake_backen
 
     assert fake_backend.list_windows_calls > calls_after_first, "探活失败后必须重枚举桌面"
     assert client._locate_cache.window_hits == hits_after_first
+
+
+# -- 红线：runtime id 没变，但身份变了 -------------------------------------
+#
+# 上面那些测试都靠 ``rebuild_windows()`` 让 runtime id 整体换代，于是「runtime
+# id 相等」这一条就足以兜住一切——这也意味着 ``_probe_matches`` 里另外四项
+# （pid / name / automation_id / control_type / class_name）即使被删掉，测试
+# 依然全绿。真实世界里更阴险的情形恰好相反：**runtime id 还是那个，字段却
+# 漂了**（句柄被回收后被别的控件复用、进程重启后 runtime id 从头分配）。下面
+# 用 ``probe_drift`` 逐项构造这种漂移，把四项检查分别钉住。
+
+
+DRIFTING_FIELDS = {
+    "name": {"name": "别的东西"},
+    "automation_id": {"automation_id": "OtherButton"},
+    "control_type": {"control_type": "Edit"},
+    "class_name": {"class_name": "OtherClass"},
+    "process_id": {"process_id": 9999},
+}
+
+
+@pytest.mark.parametrize("field", sorted(DRIFTING_FIELDS))
+def test_probe_field_drift_invalidates_the_cache(
+    client: UiaClient, fake_backend, field
+):
+    """runtime id 相同但任一身份字段漂移 → 必须当陈旧处理并回退全量。"""
+    client.set_text(WINDOW, "a", automation_id="SaveButton")
+    assert _loads(fake_backend) == 1
+    assert client._locate_cache.hits == 0
+
+    # 第一次定位之后才让字段漂移：这样缓存里存的是「漂移前」的身份。
+    fake_backend.probe_drift["fake-save"] = dict(DRIFTING_FIELDS[field])
+    client.set_text(WINDOW, "b", automation_id="SaveButton")
+
+    assert _loads(fake_backend) == 2, f"{field} 漂移后仍命中了缓存"
+    assert client._locate_cache.hits == 0, f"{field} 漂移不该计入命中"
+    assert client._locate_cache.stale >= 1, f"{field} 漂移没被记为陈旧"
+
+
+def test_probe_without_runtime_id_never_enters_the_cache(
+    client: UiaClient, fake_backend
+):
+    """拿不到 runtime id 就只能靠名字猜，猜错就是点错控件——宁可不缓存。"""
+    fake_backend.probe_drift["fake-save"] = {"runtime_id": []}
+    fake_backend.probe_drift["fake-notepad"] = {"runtime_id": []}
+    client.set_text(WINDOW, "a", automation_id="SaveButton")
+    assert len(client._locate_cache) == 0
+    # 窗口层也一样：没有 runtime id 就不该把窗口节点记进缓存。
+    assert client._locate_cache.stats()["windows"] == 0
+
+
+def test_cached_entry_without_runtime_id_is_rejected(client: UiaClient, fake_backend):
+    """条目里 runtime id 是空的（理论上进不来）也必须拒绝，不能只比字段。"""
+    from appport_bridge.uia import _CachedLocate
+
+    client.set_text(WINDOW, "a", automation_id="SaveButton")
+    entry = next(iter(client._locate_cache._entries.values()))
+    # 手工伪造一条「runtime id 为空」的条目，模拟旧版本写进来的脏数据。
+    empty = _CachedLocate(
+        root=entry.root,
+        node=entry.node,
+        located_by=entry.located_by,
+        root_runtime_id=(),
+        node_runtime_id=(),
+        node_pid=entry.node_pid,
+        node_name=entry.node_name,
+        node_automation_id=entry.node_automation_id,
+        node_control_type=entry.node_control_type,
+        node_class_name=entry.node_class_name,
+        created=entry.created,
+    )
+    assert client._probe_matches(empty) is False
+

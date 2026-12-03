@@ -120,6 +120,10 @@ class FakeBackend:
         self.probe_calls: list[str] = []
         #: handle → 伪造的 probe 返回值（None 表示元素已消失）
         self.probe_overrides: dict[str, dict | None] = {}
+        #: handle → 最近一次真实 probe 的结果，``probe_drift`` 以它为底稿
+        self.last_probes: dict[str, dict] = {}
+        #: handle → 在真身上叠加的字段漂移，用来造「runtime_id 没变但身份变了」
+        self.probe_drift: dict[str, dict] = {}
         #: 置 True 后所有 probe 都返回 None（元素已消失）
         self.elements_gone = False
         #: 每次 rebuild_windows() 递增，让已缓存的 runtime id 全部失效
@@ -184,14 +188,21 @@ class FakeBackend:
 
     # -- locate cache support -----------------------------------------
     def probe(self, node: ControlNode) -> dict | None:
-        """廉价读回控件身份；测试可用 ``probe_overrides`` / ``elements_gone`` 造假。"""
+        """廉价读回控件身份；测试可用 ``probe_overrides`` / ``elements_gone`` 造假。
+
+        ``probe_drift`` 是比 ``probe_overrides`` 更细的一层：它只覆盖指定的
+        几个字段，runtime_id 默认保持原样——用来构造"runtime id 还是那个、
+        名字/automation_id/pid 却变了"这种真实世界里会发生（元素被回收、
+        句柄被复用）的漂移。缓存必须在这种情形下判陈旧，否则就会点到
+        别的控件上。
+        """
         key = str(node.handle)
         self.probe_calls.append(key)
         if key in self.probe_overrides:
             return self.probe_overrides[key]
         if self.elements_gone:
             return None
-        return {
+        payload = {
             "control_type": node.control_type,
             "name": node.name,
             "automation_id": node.automation_id,
@@ -199,6 +210,11 @@ class FakeBackend:
             "process_id": getattr(node.handle, "process_id", None),
             "runtime_id": list(self._runtime_id(key)),
         }
+        self.last_probes[key] = dict(payload)
+        drift = self.probe_drift.get(key)
+        if drift:
+            payload = {**payload, **drift}
+        return payload
 
     def _runtime_id(self, key: str) -> tuple[int, ...]:
         """同一 handle 在同一代里返回稳定的 runtime id，代际切换即全部作废。"""
