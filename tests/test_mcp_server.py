@@ -9,7 +9,13 @@ import pytest
 
 from appport_bridge import mcp_server
 from appport_bridge.config import Config
+from appport_bridge.meta_tools import META_DEFINITIONS
 from appport_bridge.tools import TOOL_DEFINITIONS
+
+#: 无 adapter 时的默认出口：原语 + meta（expert 档）。
+EXPERT_NAMES = [d["name"] for d in TOOL_DEFINITIONS] + [
+    d["name"] for d in META_DEFINITIONS
+]
 
 
 def test_build_server_registers_all_tools():
@@ -27,12 +33,14 @@ def test_schemas_cover_every_definition():
 
 def test_list_tools_payload_shape():
     tools = mcp_server.list_tools_payload()
-    assert len(tools) == len(TOOL_DEFINITIONS)
+    # 无 adapter 的默认出口 = 原语 + meta（expert 档），两者都来自 ToolDefinition。
+    assert len(tools) == len(TOOL_DEFINITIONS) + len(META_DEFINITIONS)
     by_name = {tool.name: tool for tool in tools}
-    for definition in TOOL_DEFINITIONS:
+    schemas = {**mcp_server.SCHEMAS, **mcp_server.META_SCHEMAS}
+    for definition in list(TOOL_DEFINITIONS) + list(META_DEFINITIONS):
         tool = by_name[definition["name"]]
         assert tool.description == definition["description"]
-        assert tool.input_schema == mcp_server.SCHEMAS[definition["name"]]
+        assert tool.input_schema == schemas[definition["name"]]
 
 
 def test_call_tool_returns_text_content(monkeypatch):
@@ -87,7 +95,7 @@ def test_main_parses_config_flag(monkeypatch):
     monkeypatch.setattr(mcp_server, "serve_stdio", fake_serve)
     assert mcp_server.main([]) == 0
     assert recorded["config"] is not None
-    assert recorded["surface"].names == [d["name"] for d in TOOL_DEFINITIONS]
+    assert recorded["surface"].names == EXPERT_NAMES
 
 
 def test_resolve_arguments_requires_dict():
@@ -149,8 +157,9 @@ def test_adapter_surface_can_keep_primitives():
     surface = mcp_server.build_surface(
         Config(), adapters=[_notepad_adapter()], include_primitives=True
     )
-    assert set(surface.names) == {d["name"] for d in TOOL_DEFINITIONS} | {"write_note"}
+    assert set(surface.names) == set(EXPERT_NAMES) | {"write_note"}
     assert "原语工具" in surface.describe()
+    assert "meta 工具" in surface.describe()
 
 
 def test_adapter_surface_rejects_duplicate_tool_names():
@@ -195,7 +204,6 @@ def test_adapter_surface_reports_unknown_tool():
 
 
 def test_main_parses_adapter_flags(monkeypatch, tmp_path):
-    from appport_bridge.solidify import parse_adapter
 
     adapter = _notepad_adapter()
     recorded = {}

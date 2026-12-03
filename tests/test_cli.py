@@ -121,7 +121,6 @@ def test_main_returns_zero_on_success(monkeypatch):
 
 
 def test_version_option_prints_package_version(app, runner):
-    from appport_bridge import __version__
 
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0

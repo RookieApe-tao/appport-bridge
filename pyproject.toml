@@ -28,7 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 # uiautomation 作为 pywinauto 不可用时的备选后端。
 uiautomation = ["uiautomation>=2.0; sys_platform == 'win32'"]
-dev = ["pytest>=8", "pytest-cov>=5"]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6"]
 
 [project.urls]
 Homepage = "https://github.com/RookieApe-tao/appport-bridge"
@@ -53,3 +53,6 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F"]
+# 中文注释按字符计宽，88 列对含中文的行过于苛刻；行宽留给 review，
+# 这里只保留真正的语法/未定义问题。
+ignore = ["E501"]

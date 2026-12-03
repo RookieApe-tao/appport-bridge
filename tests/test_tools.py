@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from appport_bridge import tools
-from appport_bridge.config import Config
 from appport_bridge.tools import (
     PARAM_TYPES,
     TOOL_DEFINITIONS,

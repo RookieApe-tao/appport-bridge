@@ -217,7 +217,6 @@ def test_run_unknown_tool(client: UiaClient):
 
 
 def test_window_not_found_is_reported(client: UiaClient):
-    adapter = parse_adapter(_adapter(name="ghost"))
     data = json.loads(json.dumps(MINIMAL))
     data["adapter"]["target"] = {"window_title_contains": "不存在的窗口"}
     runner = AdapterRunner(client, parse_adapter(data))

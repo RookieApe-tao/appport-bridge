@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import random
-import textwrap
 from dataclasses import replace
 
 import pytest

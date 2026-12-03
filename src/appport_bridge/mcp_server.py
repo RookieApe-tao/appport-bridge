@@ -15,6 +15,11 @@
   调试。语义工具的定义来自 adapter 文件，仍是 ToolDefinition v0.1，所以与 CLI
   出口共用同一套 ``inputSchema`` 生成逻辑。
 
+``--primitives`` 打开的是 **expert 档**：原语之外还带 4 个 meta 工具
+（read_session / solidify_from_session / validate_adapter / run_adapter_tool），
+让模型只靠 MCP 就能走完「探索 → 录制 → 固化 → 验证 → 回放」，不再需要人切到
+CLI。``--record-file`` 给标准输入的原语调用旁路记账，等价于 CLI 的 ``--record``。
+
 实现使用官方 ``mcp`` 包的低阶 ``Server``：它允许我们原样交出自己生成的 JSON
 Schema（FastMCP / MCPServer 会从函数签名重新推导 schema，反而无法保证与
 ToolDefinition 一致）。
@@ -29,11 +34,16 @@ from typing import Any, Mapping, Sequence
 
 from . import __version__
 from .config import Config, ConfigError, load_config
+from .meta_tools import (
+    META_DEFINITIONS,
+    SessionRecorder,
+    call_meta_tool,
+    is_meta_tool,
+)
 from .solidify import (
     Adapter,
     AdapterError,
     AdapterRunner,
-    adapter_input_schema,
     adapter_tool_definitions,
     load_adapters,
 )
@@ -48,6 +58,7 @@ __all__ = [
     "main",
     "serve_stdio",
     "SCHEMAS",
+    "META_SCHEMAS",
 ]
 
 SERVER_NAME = "appport-bridge"
@@ -59,6 +70,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     definition["name"]: to_input_schema(definition) for definition in TOOL_DEFINITIONS
 }
 
+#: name -> JSON Schema for the four meta tools (expert 档才有意义)。
+META_SCHEMAS: dict[str, dict[str, Any]] = {
+    definition["name"]: to_input_schema(definition)
+    for definition in META_DEFINITIONS
+}
+
 
 class McpArgumentError(ValueError):
     """Raised when a tool call's ``arguments`` payload is not a JSON object."""
@@ -67,9 +84,10 @@ class McpArgumentError(ValueError):
 class Surface:
     """The exact set of tools a server instance exposes.
 
-    Holds the ToolDefinition list (primitive and/or semantic), the JSON Schemas
-    derived from it, and a dispatch function that knows which implementation
-    (UIA primitive vs adapter step runner) backs each name.
+    Holds the ToolDefinition list (primitive, meta and/or semantic), the JSON
+    Schemas derived from it, and a dispatch function that knows which
+    implementation (UIA primitive vs adapter step runner vs meta tool) backs
+    each name.
     """
 
     def __init__(
@@ -78,6 +96,7 @@ class Surface:
         *,
         adapters: Mapping[str, Adapter] | None = None,
         client: UiaClient | None = None,
+        recorder: SessionRecorder | None = None,
     ) -> None:
         self.definitions = [dict(definition) for definition in definitions]
         self.schemas: dict[str, dict[str, Any]] = {
@@ -86,6 +105,7 @@ class Surface:
         }
         self.adapters: dict[str, Adapter] = dict(adapters or {})
         self.client = client
+        self.recorder = recorder
 
     # -- introspection -----------------------------------------------------
 
@@ -109,11 +129,18 @@ class Surface:
                     for adapter in by_name.values()
                 )
             )
-        if any(name not in self.adapters for name in self.names):
-            parts.append(
-                "原语工具: "
-                + ", ".join(name for name in self.names if name not in self.adapters)
-            )
+        primitives = [
+            name
+            for name in self.names
+            if name not in self.adapters and not is_meta_tool(name)
+        ]
+        if primitives:
+            parts.append("原语工具: " + ", ".join(primitives))
+        meta = [name for name in self.names if is_meta_tool(name)]
+        if meta:
+            parts.append("meta 工具: " + ", ".join(meta))
+        if self.recorder is not None:
+            parts.append(f"录制: {self.recorder.path}")
         return "；".join(parts) or "<空>"
 
     # -- execution ---------------------------------------------------------
@@ -129,21 +156,27 @@ class Surface:
             }
 
         adapter = self.adapters.get(name)
-        if adapter is None:
-            if name not in self.schemas:
-                return {
-                    "ok": False,
-                    "error": {
-                        "code": "UNKNOWN_TOOL",
-                        "message": f"未知工具: {name}；可用: {', '.join(self.names)}",
-                    },
-                }
-            if self.client is None:
-                return run_tool(name, resolved, config=config)
-            return run_tool(name, resolved, client=self.client, config=config)
+        if adapter is not None:
+            runner = AdapterRunner(self.client or UiaClient(config), adapter)
+            return runner.run(name, resolved)
 
-        runner = AdapterRunner(self.client or UiaClient(config), adapter)
-        return runner.run(name, resolved)
+        if is_meta_tool(name):
+            return call_meta_tool(name, resolved, client=self.client)
+
+        if name not in self.schemas:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "UNKNOWN_TOOL",
+                    "message": f"未知工具: {name}；可用: {', '.join(self.names)}",
+                },
+            }
+        if self.recorder is not None:
+            # --record-file：动作照常执行，顺带把这一步记进 session。
+            return self.recorder.call(name, resolved, config)
+        if self.client is None:
+            return run_tool(name, resolved, config=config)
+        return run_tool(name, resolved, client=self.client, config=config)
 
     # -- projection --------------------------------------------------------
 
@@ -166,12 +199,17 @@ def build_surface(
     adapters: Sequence[Adapter] = (),
     include_primitives: bool | None = None,
     client: UiaClient | None = None,
+    recorder: SessionRecorder | None = None,
 ) -> Surface:
     """Assemble the exposed tool set for one server run.
 
     ``include_primitives`` defaults to ``True`` when no adapter is given (the
     pre-adapter behaviour) and ``False`` when adapters are loaded — agents then
     only see semantic tools, which is the whole point of an adapter.
+
+    Primitives and the meta tools travel together: 只有拿到原语的档位才能靠
+    原语探索并录制，meta 工具离开原语没有意义。终端用户的纯语义出口里不出现
+    它们。
     """
     definitions: list[dict[str, Any]] = []
     adapter_map: dict[str, Adapter] = {}
@@ -180,6 +218,7 @@ def build_surface(
         include_primitives = not adapters
     if include_primitives:
         definitions.extend(TOOL_DEFINITIONS)
+        definitions.extend(META_DEFINITIONS)
 
     for adapter in adapters:
         for definition in adapter_tool_definitions(adapter):
@@ -196,7 +235,9 @@ def build_surface(
     if not definitions:
         raise AdapterError("没有可暴露的工具：既没有 adapter 也没有原语")
 
-    return Surface(definitions, adapters=adapter_map, client=client)
+    return Surface(
+        definitions, adapters=adapter_map, client=client, recorder=recorder
+    )
 
 
 def _json_dumps(payload: Any) -> str:
@@ -260,10 +301,28 @@ def build_server(config: Config, surface: Surface | None = None) -> Any:
             "这是一组针对特定桌面软件的语义工具：直接调用即可，内部会自动定位窗口、"
             "点击控件并回读校验。" + instructions
         )
-    if any(not active.is_adapter_tool(name) for name in active.names):
+    primitive_names = [
+        name
+        for name in active.names
+        if not active.is_adapter_tool(name) and not is_meta_tool(name)
+    ]
+    if primitive_names:
         instructions = (
             "先用 list_windows 找到目标窗口标题，再用 inspect_window 查看控件树，"
             "最后用 click_control / set_text / read_value 操作。" + instructions
+        )
+    meta_names = [name for name in active.names if is_meta_tool(name)]
+    if meta_names:
+        instructions = (
+            "这是一组可以直接固化成 adapter 的工具：用原语探索时调用会被记进 session，"
+            "再用 solidify_from_session 产出 YAML、validate_adapter 校验、"
+            "run_adapter_tool 立刻回放验证。" + instructions
+        )
+    if active.recorder is not None:
+        instructions = (
+            f"本次会话开启了录制，所有原语调用都会追加到 {active.recorder.path}；"
+            "完成后调 read_session 检查步骤，再调 solidify_from_session 固化。"
+            + instructions
         )
 
     return Server(
@@ -326,7 +385,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--primitives",
         action="store_true",
-        help="同时暴露 UIA 原语工具（调试用）",
+        help="同时暴露 UIA 原语工具与 meta 工具（探索/录制/固化，expert 档）",
+    )
+    parser.add_argument(
+        "--record-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "把每次原语调用追加记录到该 session 文件（等价 CLI --record）；"
+            "之后用 solidify_from_session 固化"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -336,12 +404,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[appport-bridge] {exc}", file=sys.stderr)
         return 2
 
+    recorder: SessionRecorder | None = None
+    if args.record_file:
+        if not args.primitives:
+            # 录制只对原语调用有意义；不暴露原语的档位一定是纯语义出口。
+            print(
+                "[appport-bridge] --record-file 需要配合 --primitives 使用",
+                file=sys.stderr,
+            )
+            return 2
+        recorder = SessionRecorder(args.record_file)
+
     try:
         adapters = load_adapters(args.adapter) if args.adapter else []
         surface = build_surface(
             config,
             adapters=adapters,
             include_primitives=True if args.primitives else None,
+            recorder=recorder,
         )
     except AdapterError as exc:
         print(f"[appport-bridge] {exc}", file=sys.stderr)
