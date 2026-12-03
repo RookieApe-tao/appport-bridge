@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(r"D:\Project\appport-bridge")
+ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "appport_bridge" / "uia.py"
 BACKUP = ROOT / ".git" / "uia_mutation_backup.py"
 

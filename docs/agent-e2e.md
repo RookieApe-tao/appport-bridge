@@ -189,6 +189,12 @@ rows = ["$Recycle.Bin", "$SysReset", "$UemBackUp"]   <- C:\ 的内容
 > 第 4 条备注：7-Zip 显示 `C:\Program Files\` 是因为输入里带了尾部分隔符
 > `7-Zip\`，它把「尾分隔符」理解成“显示父级”。**返回的行是 `7-Zip` 目录的内容**
 > （`Lang` / `7-zip.chm` / `7-zip.dll`），导航是对的。想避免这一条歧义就去掉尾部反斜杠。
+>
+> 这个现象**只在「从父目录导航进子目录」时出现**（7-Zip 把输入解释成"在父目录里选中
+> 子目录"，标题停在父级）。已经在子目录里、再重复传同一个带尾分隔符的值，标题就正常
+> 显示子目录本身——实测连跑 `C:\Program Files（父）→ 带尾分隔符 C:\Program Files\7-Zip\`
+> 标题是 `C:\Program Files\`，紧接着同值再跑一次标题变成 `C:\Program Files\7-Zip\`。
+> 也就是说这是"导航动作的显示副作用"，不是路径解析错，两次返回的行都是对的。
 
 对照：用修正前的旧 adapter（`click(DropDown)` 版本）跑 `path=C:\Users`：
 

@@ -231,11 +231,18 @@ def test_window_cache_is_dropped_when_probe_fails(client: UiaClient, fake_backen
 
     # 顶层窗口探活失效（窗口被关掉、或句柄背后的元素换了）：
     # 必须丢掉窗口缓存重新 list_windows，而不是继续用旧节点。
+    assert client._locate_cache.stats()["windows"] == 1, "第一次定位后窗口条目应该在缓存里"
+
     fake_backend.probe_overrides["fake-notepad"] = None
     client.set_text(WINDOW, "b", automation_id="SaveButton")
 
     assert fake_backend.list_windows_calls > calls_after_first, "探活失败后必须重枚举桌面"
     assert client._locate_cache.window_hits == hits_after_first
+
+    # 只断言「重枚举了」是不够的：``drop_window`` 改成 ``pass``（条目留着不清）
+    # 时上面两条照样过——探活失败了反正也会往下走全量枚举。真正要钉住的是
+    # 「废条目真的被删掉」，否则它会在探活恢复后重新被当成命中。
+    assert client._locate_cache.stats()["windows"] == 0, "探活失败的窗口条目必须从缓存里删掉"
 
 
 # -- 红线：runtime id 没变，但身份变了 -------------------------------------
