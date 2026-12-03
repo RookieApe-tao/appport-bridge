@@ -714,3 +714,88 @@ def test_replay_reports_window_not_found_when_relocation_also_fails(client: UiaC
     envelope = runner.run("write_note", {"text": "x"})
     assert envelope["ok"] is False
     assert envelope["error"]["code"] == "WINDOW_NOT_FOUND"
+
+
+# -- 触发重解析的那一步：{{window.title}} 必须已经是新值 -------------------
+
+
+def _renaming_expect_adapter(expect: dict | None) -> dict:
+    """第 2 步是「触发重解析」的那一步，可在它上面挂 expect 校验取值时机。"""
+    data = _renaming_adapter()
+    step = {
+        "action": "set_text",
+        "locate": {"automation_id": "10007", "control_type": "Edit"},
+        "text": "x",
+    }
+    if expect is not None:
+        step["expect"] = expect
+    data["tools"][0]["steps"] = [data["tools"][0]["steps"][0], step]
+    return data
+
+
+def _no_cache(config):
+    """关掉定位缓存。
+
+    窗口级缓存命中时会直接复用「同一个窗口」的旧节点，标题失配根本不会再
+    走到重解析分支上（这本身是对的：窗口还是那个窗口）。要验证「重解析那一步
+    的 {{window.title}} 取值时机」，就得让它真的走一遍重解析。
+    """
+    from dataclasses import replace
+
+    from appport_bridge.config import CacheConfig
+
+    return replace(config, cache=CacheConfig(enabled=False))
+
+
+def test_triggering_step_sees_the_renamed_window_title(fake_config):
+    """触发重解析的那一步自身，{{window.title}} 应取「重解析后」的新标题。
+
+    语义定调：expect 在动作 + 重解析都完成之后求值。否则本来已经收敛好的
+    一次回放，会因为比对时用的还是旧标题而莫名报 ADAPTER_EXPECT —— 而
+    "把状态写进标题" 的软件（Everything / 另存为 / 切页面）恰恰最需要这种断言。
+    """
+    from appport_bridge.uia import UiaClient
+
+    config = _no_cache(fake_config)
+    backend = _RenamingBackend(
+        config,
+        initial_title="README.md - Everything",
+        renamed_title="{text} - Everything",
+    )
+    client = UiaClient(config, backend=backend)
+    runner = AdapterRunner(
+        client,
+        parse_adapter(_renaming_expect_adapter({"window": "{{window.title}}"})),
+        sleep=lambda _s: None,
+    )
+
+    envelope = runner.run("write_note", {"query": "appport", "limit": 1})
+
+    assert envelope["ok"] is True, envelope
+    assert envelope["data"]["steps"][1]["window_reresolved"] is True
+    # 若 scope 停留在旧标题，第 2 步的 expect 会拿 "README.md - Everything" 去比对
+    assert envelope["data"]["steps"][1]["window_reresolved"] is True
+    assert envelope["data"]["result"]["window"] == "appport - Everything"
+
+
+def test_expect_still_fails_on_a_genuinely_wrong_title(fake_config):
+    """新标题求值不能掩盖真实失败：expect 一个真的不对的标题仍要报 ADAPTER_EXPECT。"""
+    from appport_bridge.uia import UiaClient
+
+    config = _no_cache(fake_config)
+    backend = _RenamingBackend(
+        config,
+        initial_title="README.md - Everything",
+        renamed_title="{text} - Everything",
+    )
+    client = UiaClient(config, backend=backend)
+    runner = AdapterRunner(
+        client,
+        parse_adapter(_renaming_expect_adapter({"window": "完全不相干的标题"})),
+        sleep=lambda _s: None,
+    )
+
+    envelope = runner.run("write_note", {"query": "appport", "limit": 1})
+
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "ADAPTER_EXPECT"

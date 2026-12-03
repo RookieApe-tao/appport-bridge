@@ -139,6 +139,26 @@ steps:
 - expect 里的字符串同样支持占位符。
 - 失败 → 整体 `{"ok": false, "error": {"code": "ADAPTER_EXPECT", "message": "第 N 步校验失败：..."}}`。
 
+### 求值时机：动作（含窗口重解析）之后
+
+`expect` 在该步的**动作执行完成之后**才求值，`{{window.*}}` 取的是这一步
+**实际使用的**窗口——包括这一步触发的窗口重解析。
+
+这一点在"动作会改窗口标题"的软件上很要紧。Everything 写进搜索词后标题就变成
+`<查询词> - Everything`，回放到下一步时会按 adapter 的 target 重新解析窗口
+（结果里标 `window_reresolved: true`）。如果你的断言写成：
+
+```yaml
+- action: set_text
+  locate: {automation_id: "10007", control_type: Edit}
+  text: "{{query}}"
+  expect:
+    window: "{{query}} - Everything"   # 动作 + 重解析完成后的新标题
+```
+
+比对时 `window.title` 已经是新值，断言通过；反过来，如果期望的是一个真的
+对不上的标题，仍然会如实报 `ADAPTER_EXPECT`——重解析不会掩盖真实的失败。
+
 ## 6. 返回结构
 
 成功：

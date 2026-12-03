@@ -719,14 +719,17 @@ class AdapterRunner:
                 step_data, window, reresolved = self._run_step_retrying_window(
                     step, scope, window
                 )
+                if reresolved:
+                    # 这一步触发了重解析，窗口标题已经是新的了：先刷新 scope，
+                    # 再求值 expect —— 否则「动作 + 重解析」完成后比对用的还是旧
+                    # 标题，一条本该通过的断言会莫名其妙地失败。
+                    scope["window"] = window
                 if step.get("as"):
                     scope[str(step["as"])] = step_data
                 self._check_expectation(step, step_data, index, scope)
                 record = {"index": index, "action": step["action"], "ok": True}
                 if reresolved:
                     record["window_reresolved"] = True
-                    # 后续步骤里的 {{window.title}} 也要跟着换，否则占位符又带回旧标题
-                    scope["window"] = window
                 if isinstance(step_data, Mapping):
                     if step_data.get("method"):
                         record["method"] = step_data["method"]
@@ -810,6 +813,10 @@ class AdapterRunner:
         action = step["action"]
         title = str(window.get("title") or "")
         pid = window.get("pid")
+        # step 里的 {{window.*}} 必须跟着「这一步实际用的窗口」走：触发重解析的那
+        # 一步，scope 里的 window 还是旧的，直接查会拿回旧标题。
+        if scope.get("window") is not window:
+            scope = {**scope, "window": window}
 
         if action == "wait":
             waited_ms = int(_substitute(step["ms"], scope))
