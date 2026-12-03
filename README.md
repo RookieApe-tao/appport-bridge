@@ -3,6 +3,7 @@
 [![CI](https://github.com/RookieApe-tao/appport-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/RookieApe-tao/appport-bridge/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/appport-bridge.svg)](https://pypi.org/project/appport-bridge/)
 [![Python versions](https://img.shields.io/pypi/pyversions/appport-bridge.svg)](https://pypi.org/project/appport-bridge/)
+[![RookieApe-tao/appport-bridge MCP server](https://glama.ai/mcp/servers/RookieApe-tao/appport-bridge/badges/score.svg)](https://glama.ai/mcp/servers/RookieApe-tao/appport-bridge)
 
 给没有 API 的 Windows 桌面软件开一个 **MCP 端口** —— 让 AI agent 通过 MCP 工具直接驱动它们。
 
