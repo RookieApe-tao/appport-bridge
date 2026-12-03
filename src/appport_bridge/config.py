@@ -38,12 +38,14 @@ from pathlib import Path
 from typing import Any, Iterable
 
 __all__ = [
+    "CacheConfig",
     "Config",
     "ConfigError",
     "HumanizeConfig",
     "InspectConfig",
     "LocateConfig",
     "TimeoutsConfig",
+    "TreeConfig",
     "DEFAULT_CONFIG_PATH",
     "default_config_path",
     "load_config",
@@ -108,6 +110,19 @@ class TreeConfig:
 
 
 @dataclass(frozen=True)
+class CacheConfig:
+    """Locate-result cache (see ``uia._LocateCache``)."""
+
+    #: 命中缓存的定位会跳过整棵控件树的重枚举（实测 ~2s/次）。
+    #: 关掉后每次定位都重新走一遍树，行为与 0.3.x 一致。
+    enabled: bool = True
+    #: 缓存条目的存活时间（毫秒）。0 表示不过期，只靠活体校验兜底。
+    ttl_ms: int = 5000
+    #: 最多缓存多少条定位结果；超出后按 LRU 淘汰。
+    max_entries: int = 256
+
+
+@dataclass(frozen=True)
 class LocateConfig:
     """Order in which control attributes are matched when locating a control."""
 
@@ -128,6 +143,7 @@ class Config:
     inspect: InspectConfig = field(default_factory=InspectConfig)
     locate: LocateConfig = field(default_factory=LocateConfig)
     tree: TreeConfig = field(default_factory=TreeConfig)
+    cache: CacheConfig = field(default_factory=CacheConfig)
     source: str | None = None
 
 
@@ -273,6 +289,23 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
     if not ok_max_children:
         warnings.append("tree.max_children 非法，使用默认值 100")
 
+    cache_raw = _mapping(data.get("cache"), "cache", warnings)
+    cache_enabled, ok_cache_enabled = _as_bool(
+        cache_raw.get("enabled", True), True
+    )
+    if not ok_cache_enabled:
+        warnings.append("cache.enabled 非法，使用默认值 True")
+    cache_ttl, ok_cache_ttl = _as_int(
+        cache_raw.get("ttl_ms", 5000), 5000, lo=0, hi=600_000
+    )
+    if not ok_cache_ttl:
+        warnings.append("cache.ttl_ms 非法，使用默认值 5000")
+    cache_entries, ok_cache_entries = _as_int(
+        cache_raw.get("max_entries", 256), 256, lo=0, hi=10_000
+    )
+    if not ok_cache_entries:
+        warnings.append("cache.max_entries 非法，使用默认值 256")
+
     config = Config(
         timeouts=TimeoutsConfig(
             com_timeout_ms=com_timeout, search_timeout_ms=search_timeout
@@ -293,6 +326,11 @@ def parse_config(data: dict[str, Any]) -> tuple[Config, list[str]]:
         ),
         locate=LocateConfig(priority=priority, search_depth=search_depth),
         tree=TreeConfig(max_children=max_children),
+        cache=CacheConfig(
+            enabled=cache_enabled,
+            ttl_ms=cache_ttl,
+            max_entries=cache_entries,
+        ),
     )
     return config, warnings
 

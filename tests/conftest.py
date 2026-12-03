@@ -116,6 +116,15 @@ class FakeBackend:
         self.list_windows_calls = 0
         #: 每次 load_children 的 (node.name, max_depth, max_children)
         self.load_calls: list[tuple[str, int, int]] = []
+        #: 每次 probe 的 handle 字符串，用于断言缓存命中时确实做了活体校验
+        self.probe_calls: list[str] = []
+        #: handle → 伪造的 probe 返回值（None 表示元素已消失）
+        self.probe_overrides: dict[str, dict | None] = {}
+        #: 置 True 后所有 probe 都返回 None（元素已消失）
+        self.elements_gone = False
+        #: 每次 rebuild_windows() 递增，让已缓存的 runtime id 全部失效
+        self.runtime_generation = 0
+        self.runtime_ids: dict[str, tuple[int, ...]] = {}
 
     # -- protocol -----------------------------------------------------
     def list_windows(self) -> list[ControlNode]:
@@ -172,6 +181,37 @@ class FakeBackend:
 
     def has_focus(self, node: ControlNode) -> bool:
         return str(node.handle) in self.focused_ids
+
+    # -- locate cache support -----------------------------------------
+    def probe(self, node: ControlNode) -> dict | None:
+        """廉价读回控件身份；测试可用 ``probe_overrides`` / ``elements_gone`` 造假。"""
+        key = str(node.handle)
+        self.probe_calls.append(key)
+        if key in self.probe_overrides:
+            return self.probe_overrides[key]
+        if self.elements_gone:
+            return None
+        return {
+            "control_type": node.control_type,
+            "name": node.name,
+            "automation_id": node.automation_id,
+            "class_name": node.class_name,
+            "process_id": getattr(node.handle, "process_id", None),
+            "runtime_id": list(self._runtime_id(key)),
+        }
+
+    def _runtime_id(self, key: str) -> tuple[int, ...]:
+        """同一 handle 在同一代里返回稳定的 runtime id，代际切换即全部作废。"""
+        cached = self.runtime_ids.get(key)
+        if cached is None:
+            cached = (self.runtime_generation, len(self.runtime_ids) + 1, hash(key) & 0xFFFF)
+            self.runtime_ids[key] = cached
+        return cached
+
+    def rebuild_windows(self) -> None:
+        """模拟窗口被关掉重开：所有元素的 runtime id 换代。"""
+        self.runtime_generation += 1
+        self.runtime_ids.clear()
 
     def force_foreground(self, node: ControlNode) -> bool:
         self.foreground_calls.append(node)

@@ -20,10 +20,11 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Protocol, Sequence
 
-from .config import Config, LocateConfig, TimeoutsConfig
+from .config import CacheConfig, Config, LocateConfig, TimeoutsConfig
 from .humanize import Humanize, MouseMover
 
 __all__ = [
@@ -307,6 +308,9 @@ class UiaBackend(Protocol):
         self, node: ControlNode, *, max_depth: int, max_children: int = 0
     ) -> None: ...
 
+    def probe(self, node: ControlNode) -> dict[str, Any] | None:
+        """廉价地读回控件身份（不许枚举子节点），元素已消失返回 ``None``。"""
+
     def click(self, node: ControlNode) -> None: ...
 
     def click_at(self, x: int, y: int) -> None: ...
@@ -517,6 +521,29 @@ class PywinautoBackend:
             self.load_children(
                 child, max_depth=max_depth - 1, max_children=max_children
             )
+
+    def probe(self, node: ControlNode) -> dict[str, Any] | None:
+        """读回控件的身份，用来判断缓存里的元素还活着没有。
+
+        只碰 COM 属性（不发 FindAll、不枚举子节点），因此单次约 1-3ms；
+        UIA 元素被销毁后属性访问会抛 ``COMError``，这里统一折成 ``None``。
+        """
+        handle = node.handle
+        if handle is None:
+            return None
+        info = handle.element_info
+        try:
+            return {
+                "control_type": str(info.control_type or ""),
+                "name": str(info.name or ""),
+                "automation_id": str(info.automation_id or ""),
+                "class_name": str(info.class_name or ""),
+                "process_id": info.process_id,
+                "runtime_id": list(info.runtime_id or []),
+                "rect": _pywinauto_rect(handle).to_dict(),
+            }
+        except Exception:  # noqa: BLE001 - 元素已销毁或 COM 调用失败
+            return None
 
     def click(self, node: ControlNode) -> None:
         # 优先走 UIA InvokePattern：不依赖窗口是否在前台、是否被别的窗口遮挡。
@@ -849,6 +876,160 @@ def select_backend(config: Config) -> UiaBackend:
 # --------------------------------------------------------------------------
 
 
+@dataclass
+class _CachedLocate:
+    """一条定位缓存：命中前必须再做一次活体校验才允许使用。"""
+
+    root: ControlNode
+    node: ControlNode
+    located_by: str
+    root_runtime_id: tuple[int, ...]
+    node_runtime_id: tuple[int, ...]
+    node_pid: int | None
+    node_name: str
+    node_automation_id: str
+    node_control_type: str
+    node_class_name: str
+    created: float
+
+
+class _LocateCache:
+    """把「窗口 + 选择器 → 控件」的定位结果记住，省掉整棵树的重枚举。
+
+    缓存**永远只是加速**，不是权威：命中后先 ``backend.probe`` 做一次廉价
+    活体校验（只读 COM 属性，约 1-3ms），runtime_id / 进程 / 四个身份字段
+    全部对得上才使用；任何一项对不上就丢掉条目、回退到全量枚举。
+
+    没有 runtime_id 的元素直接不入缓存——UIA 的 runtime id 是元素在本次
+    桌面会话里的唯一标识，缺了它就只能靠 name 类字段猜，猜错就会点到别的
+    控件上，那是本模块绝不允许发生的事。
+    """
+
+    def __init__(self, config: CacheConfig) -> None:
+        self.config = config
+        self._entries: OrderedDict[tuple, _CachedLocate] = OrderedDict()
+        self._windows: OrderedDict[tuple, tuple[ControlNode, tuple[int, ...], float]] = (
+            OrderedDict()
+        )
+        self.hits = 0
+        self.misses = 0
+        self.stale = 0
+        self.window_hits = 0
+        self.window_misses = 0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.config.enabled) and self.config.max_entries > 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "entries": len(self._entries),
+            "windows": len(self._windows),
+            "hits": self.hits,
+            "misses": self.misses,
+            "stale": self.stale,
+            "window_hits": self.window_hits,
+            "window_misses": self.window_misses,
+        }
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._windows.clear()
+
+    # -- 窗口根节点：一次 list_windows 约 120ms，重复定位时没必要再付 ----------
+    def get_window(self, key: tuple) -> tuple[ControlNode, tuple[int, ...]] | None:
+        if not self.enabled:
+            return None
+        item = self._windows.get(key)
+        if item is None:
+            self.window_misses += 1
+            return None
+        root, runtime_id, created = item
+        ttl = self.config.ttl_ms
+        if ttl > 0 and (time.monotonic() - created) * 1000.0 > ttl:
+            self._windows.pop(key, None)
+            self.window_misses += 1
+            self.stale += 1
+            return None
+        self._windows.move_to_end(key)
+        return root, runtime_id
+
+    def put_window(
+        self, key: tuple, root: ControlNode, runtime_id: tuple[int, ...]
+    ) -> None:
+        if not self.enabled:
+            return
+        self._windows[key] = (root, runtime_id, time.monotonic())
+        self._windows.move_to_end(key)
+        while len(self._windows) > self.config.max_entries:
+            self._windows.popitem(last=False)
+
+    def drop_window(self, key: tuple) -> None:
+        if self._windows.pop(key, None) is not None:
+            self.stale += 1
+
+    def get(self, key: tuple) -> _CachedLocate | None:
+        if not self.enabled:
+            return None
+        entry = self._entries.get(key)
+        if entry is None:
+            self.misses += 1
+            return None
+        ttl = self.config.ttl_ms
+        if ttl > 0 and (time.monotonic() - entry.created) * 1000.0 > ttl:
+            # 过期不等于失效，但为了「宁可慢也不点错」这里直接放弃，
+            # 让调用方重走一次树并把新结果写回来。
+            self._entries.pop(key, None)
+            self.misses += 1
+            self.stale += 1
+            return None
+        self._entries.move_to_end(key)
+        return entry
+
+    def put(self, key: tuple, entry: _CachedLocate) -> None:
+        if not self.enabled:
+            return
+        self._entries[key] = entry
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.config.max_entries:
+            self._entries.popitem(last=False)
+
+    def drop(self, key: tuple) -> None:
+        if self._entries.pop(key, None) is not None:
+            self.stale += 1
+
+
+def _selector_signature(
+    *,
+    name: str | None,
+    automation_id: str | None,
+    control_type: str | None,
+    class_name: str | None,
+    index: int,
+    path: Sequence[dict] | None,
+    require: bool,
+) -> tuple:
+    return (
+        None if name is None else str(name),
+        None if automation_id is None else str(automation_id),
+        None if control_type is None else str(control_type),
+        None if class_name is None else str(class_name),
+        int(index),
+        tuple(
+            (
+                str((level or {}).get("control_type") or "").lower(),
+                int((level or {}).get("index") or 0),
+            )
+            for level in (path or ())
+        ),
+        bool(require),
+    )
+
+
 class UiaClient:
     """Pure-layer façade: locate, click, type, read — all guarded."""
 
@@ -866,6 +1047,7 @@ class UiaClient:
         if mover is not None:
             self.humanize.mover = mover
         self._worker = _GuardedWorker(config.timeouts.com_timeout_ms / 1000.0)
+        self._locate_cache = _LocateCache(config.cache)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -976,6 +1158,10 @@ class UiaClient:
         self, window: str, *, pid: int | None = None, depth: int | None = None
     ) -> ControlNode:
         root = self._find_window_resilient(window, pid=pid)
+        return self._load_tree(root, depth=depth)
+
+    def _load_tree(self, root: ControlNode, *, depth: int | None = None) -> ControlNode:
+        """把整棵控件树枚举进 ``root.children``（秒级，缓存未命中时才会走）。"""
         limit = self.config.locate.search_depth if depth is None else depth
         max_children = self.config.tree.max_children
         self._call(
@@ -984,6 +1170,48 @@ class UiaClient:
             )
         )
         return root
+
+    def _find_window_cached(
+        self, window: str, *, pid: int | None = None
+    ) -> ControlNode:
+        """``_find_window_resilient`` 的缓存版。
+
+        枚举顶层窗口本身就要 100-150ms（``list_windows`` 是全桌面 FindAll），
+        高频回放时这笔开销和控件定位一样值得省。窗口缓存的键是调用方给的
+        约束本身，命中后同样要 ``probe`` 确认那个顶层窗口还在。
+
+        校验不通过时**必须**丢掉缓存重枚举：窗口被关掉重开、或者同名窗口
+        换了一个，都靠这一步拦下来。
+        """
+        cache = self._locate_cache
+        if not cache.enabled:
+            return self._find_window_resilient(window, pid=pid)
+        key = (window, pid)
+        cached = cache.get_window(key)
+        if cached is not None:
+            root, runtime_id = cached
+            probe = self._probe(root)
+            if (
+                probe is not None
+                and tuple(int(item) for item in (probe.get("runtime_id") or ()))
+                == runtime_id
+            ):
+                cache.window_hits += 1
+                return root
+            cache.drop_window(key)
+        root = self._find_window_resilient(window, pid=pid)
+        probe = self._probe(root)
+        if probe is not None:
+            runtime_id = tuple(int(item) for item in (probe.get("runtime_id") or ()))
+            if runtime_id:
+                cache.put_window(key, root, runtime_id)
+        return root
+
+    def _probe(self, node: ControlNode) -> dict[str, Any] | None:
+        try:
+            return self._call(lambda: self.backend.probe(node))
+        except Exception:  # noqa: BLE001 - 探活失败一律当「不在了」处理
+            return None
 
     def _visible(self, node: ControlNode) -> Iterable[ControlNode]:
         for item in node.walk():
@@ -1209,6 +1437,185 @@ class UiaClient:
             return root, "window"
         return target, "auto_text_control"
 
+    # -- locate with cache -------------------------------------------------
+
+    def _cache_key(
+        self,
+        window: ControlNode,
+        *,
+        name: str | None,
+        automation_id: str | None,
+        control_type: str | None,
+        class_name: str | None,
+        index: int,
+        path: list[dict] | None,
+        require: bool,
+    ) -> tuple:
+        return (
+            window.name,
+            _node_pid(self.backend, window),
+            _selector_signature(
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+                index=index,
+                path=path,
+                require=require,
+            ),
+        )
+
+    def _probe_matches(self, entry: _CachedLocate) -> bool:
+        """活体校验：只读少量 COM 属性，确认缓存里那个元素还是原来那个。"""
+        try:
+            probe = self._call(lambda: self.backend.probe(entry.node))
+        except Exception:  # noqa: BLE001 - 校验失败一律当陈旧处理
+            return False
+        if not probe:
+            return False
+        runtime_id = tuple(int(item) for item in (probe.get("runtime_id") or ()))
+        if not runtime_id or not entry.node_runtime_id:
+            return False
+        if runtime_id != entry.node_runtime_id:
+            return False
+
+        def _as_pid(value: Any) -> int | None:
+            if value is None or value == "":
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return -1  # 无法判定 → 当作不匹配
+        if _as_pid(probe.get("process_id")) != entry.node_pid:
+            return False
+        return (
+            str(probe.get("name") or "") == entry.node_name
+            and str(probe.get("automation_id") or "") == entry.node_automation_id
+            and str(probe.get("control_type") or "") == entry.node_control_type
+            and str(probe.get("class_name") or "") == entry.node_class_name
+        )
+
+    def _resolve_cached(
+        self,
+        window: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        index: int = 0,
+        pid: int | None = None,
+        require: bool = True,
+        path: list[dict] | None = None,
+    ) -> tuple[ControlNode, ControlNode, str]:
+        """定位一个控件，返回 ``(窗口根节点, 目标控件, 命中档位)``。
+
+        命中缓存时不会重走整棵控件树（那是秒级的开销），但代价是把「找」
+        换成了「认」——所以必须先 ``probe`` 做活体校验，任何一项对不上就
+        丢掉条目老老实实重枚举。**宁可慢，也不许点到别的控件上。**
+        """
+        cache = self._locate_cache
+        root = self._find_window_cached(window, pid=pid)
+        if cache.enabled:
+            key = self._cache_key(
+                root,
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+                index=index,
+                path=path,
+                require=require,
+            )
+            entry = cache.get(key)
+            if entry is not None:
+                if self._probe_matches(entry):
+                    cache.hits += 1
+                    return root, entry.node, entry.located_by
+                cache.drop(key)
+        root = self._load_tree(root)
+        node, located_by = self._resolve_target(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+            require=require,
+            path=path,
+        )
+        if cache.enabled:
+            self._remember(key=None, root=root, node=node, located_by=located_by,
+                           name=name, automation_id=automation_id,
+                           control_type=control_type, class_name=class_name,
+                           index=index, path=path, require=require, pid=pid)
+        return root, node, located_by
+
+    def _remember(
+        self,
+        *,
+        key: tuple | None,
+        root: ControlNode,
+        node: ControlNode,
+        located_by: str,
+        name: str | None,
+        automation_id: str | None,
+        control_type: str | None,
+        class_name: str | None,
+        index: int,
+        path: list[dict] | None,
+        require: bool,
+        pid: int | None,
+    ) -> None:
+        cache = self._locate_cache
+        if not cache.enabled or node is root:
+            # 目标就是窗口本身（auto_text_control 兜底到 root）时无处可存：
+            # root 带着整棵树，缓存它既占内存又没意义。
+            return
+        resolved_key = key or self._cache_key(
+            root,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            class_name=class_name,
+            index=index,
+            path=path,
+            require=require,
+        )
+        try:
+            probe = self._call(lambda: self.backend.probe(node))
+        except Exception:  # noqa: BLE001 - 拿不到身份就不缓存
+            return
+        if not probe:
+            return
+        runtime_id = tuple(int(item) for item in (probe.get("runtime_id") or ()))
+        if not runtime_id:
+            return
+        root_probe = probe
+        if root is not node:
+            try:
+                root_probe = self._call(lambda: self.backend.probe(root)) or {}
+            except Exception:  # noqa: BLE001
+                root_probe = {}
+        cache.put(
+            resolved_key,
+            _CachedLocate(
+                root=root,
+                node=node,
+                located_by=located_by,
+                root_runtime_id=tuple(
+                    int(item) for item in (root_probe.get("runtime_id") or ())
+                ),
+                node_runtime_id=runtime_id,
+                node_pid=_node_pid(self.backend, node),
+                node_name=str(probe.get("name") or ""),
+                node_automation_id=str(probe.get("automation_id") or ""),
+                node_control_type=str(probe.get("control_type") or ""),
+                node_class_name=str(probe.get("class_name") or ""),
+                created=time.monotonic(),
+            ),
+        )
+
     def click_control(
         self,
         window: str,
@@ -1222,14 +1629,14 @@ class UiaClient:
         force_coordinates: bool = False,
         path: list[dict] | None = None,
     ) -> dict:
-        root = self._walk_window(window, pid=pid)
-        node, located_by = self.locate(
-            root,
+        root, node, located_by = self._resolve_cached(
+            window,
             name=name,
             automation_id=automation_id,
             control_type=control_type,
             class_name=class_name,
             index=index,
+            pid=pid,
             path=path,
         )
         rect = node.rect
@@ -1309,14 +1716,14 @@ class UiaClient:
         mode: str = "auto",
         path: list[dict] | None = None,
     ) -> dict:
-        root = self._walk_window(window, pid=pid)
-        node, located_by = self._resolve_target(
-            root,
+        root, node, located_by = self._resolve_cached(
+            window,
             name=name,
             automation_id=automation_id,
             control_type=control_type,
             class_name=class_name,
             index=index,
+            pid=pid,
             path=path,
         )
         result: dict[str, Any] = {
@@ -1386,23 +1793,41 @@ class UiaClient:
         path: list[dict] | None = None,
         max_rows: int = 0,
     ) -> dict:
-        root = self._walk_window(window, pid=pid)
-        if snapshot:
-            return {
-                "window": root.name,
-                "source": "window_snapshot",
-                "value": self._call(lambda: self.backend.window_text_snapshot(root)),
-            }
-        node, located_by = self._resolve_target(
-            root,
-            name=name,
-            automation_id=automation_id,
-            control_type=control_type,
-            class_name=class_name,
-            index=index,
-            require=False,
-            path=path,
-        )
+        if snapshot or max_rows > 0:
+            # snapshot / 按行读取都要整棵子树的物化结果（rows 来自 node.children），
+            # 缓存里只有一个控件节点，走缓存会把 rows 读成空——所以这两条路径
+            # 强制全量枚举，缓存只服务「单控件读写」。
+            root = self._walk_window(window, pid=pid)
+            if snapshot:
+                return {
+                    "window": root.name,
+                    "source": "window_snapshot",
+                    "value": self._call(
+                        lambda: self.backend.window_text_snapshot(root)
+                    ),
+                }
+            node, located_by = self._resolve_target(
+                root,
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+                index=index,
+                require=False,
+                path=path,
+            )
+        else:
+            root, node, located_by = self._resolve_cached(
+                window,
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+                index=index,
+                pid=pid,
+                require=False,
+                path=path,
+            )
         rows = extract_rows(node, max_rows) if max_rows > 0 else []
         if rows:
             # 列表容器（List / Table / Tree）的 ValuePattern 只给表头或空串，
@@ -1470,14 +1895,14 @@ class UiaClient:
         """
         if not str(text):
             raise UiaError("要键入的文本不能为空", code="INVALID_KEY")
-        root = self._walk_window(window, pid=pid)
-        node, located_by = self._resolve_target(
-            root,
+        root, node, located_by = self._resolve_cached(
+            window,
             name=name,
             automation_id=automation_id,
             control_type=control_type,
             class_name=class_name,
             index=index,
+            pid=pid,
             require=False,
             path=path,
         )
@@ -1527,14 +1952,14 @@ class UiaClient:
         brought forward first — same guard as simulated typing.
         """
         normalised = normalize_keys(keys)
-        root = self._walk_window(window, pid=pid)
-        node, located_by = self._resolve_target(
-            root,
+        root, node, located_by = self._resolve_cached(
+            window,
             name=name,
             automation_id=automation_id,
             control_type=control_type,
             class_name=class_name,
             index=index,
+            pid=pid,
             require=False,
             path=path,
         )
