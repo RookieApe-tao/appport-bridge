@@ -1,0 +1,21 @@
+# 构建上下文只需要仓库里的元数据，源码与测试都不参与（镜像装的是 PyPI 发布版）。
+.git
+.github
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+dist
+build
+*.egg-info
+tests
+docs
+scripts
+sessions
+adapters
+examples
+config.toml
+*.md
+.pypirc
