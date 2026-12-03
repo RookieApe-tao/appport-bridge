@@ -161,7 +161,7 @@ class Surface:
             return runner.run(name, resolved)
 
         if is_meta_tool(name):
-            return call_meta_tool(name, resolved, client=self.client)
+            return call_meta_tool(name, resolved, client=self.client, config=config)
 
         if name not in self.schemas:
             return {

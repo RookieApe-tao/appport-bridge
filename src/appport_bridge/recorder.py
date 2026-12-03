@@ -70,6 +70,17 @@ COMMAND_ALIASES = {
 #: 这些动作不会进 adapter（属于探查，不属于流程）
 NON_FLOW_ACTIONS = ("inspect_window", "list_windows")
 
+
+def normalise_action(action: str) -> str:
+    """把工具名/交互命令名统一成 adapter 里的动作名。
+
+    MCP 的 ``--record-file`` 与 CLI 的 ``--record`` 记的是**工具名**
+    （``click_control``），而 adapter 的动作名是 ``click``——不归一化的话录下来
+    的 session 会在固化时被判成「不支持的动作」。
+    """
+    key = str(action or "").strip().replace("_", "-").lower()
+    return COMMAND_ALIASES.get(key, key.replace("-", "_"))
+
 #: 这些动作要控件定位信息，固化时需要选择器（其它动作不关心）
 _LOCATING_ACTIONS = ("click", "set_text", "read_value", "press_key", "type_text")
 
@@ -581,7 +592,7 @@ def record_executed_step(
         selector["secret"] = True
 
     step = {
-        "action": action,
+        "action": normalise_action(action),
         "args": {key: value for key, value in recorded_args.items() if value is not None},
         "selector": selector,
         "method": (data or {}).get("method") if isinstance(data, dict) else None,
@@ -797,7 +808,7 @@ def build_adapter_draft(
     declared: dict[str, dict[str, Any]] = {}
 
     for step in session.steps:
-        action = str(step.get("action") or "")
+        action = normalise_action(str(step.get("action") or ""))
         if action in NON_FLOW_ACTIONS:
             warnings.append(f"第 {step.get('index', 0) + 1} 步是 {action}，属于探查，已跳过")
             continue

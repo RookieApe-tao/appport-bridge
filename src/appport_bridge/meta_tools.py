@@ -22,7 +22,9 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .config import Config
 from .recorder import (
+    NON_FLOW_ACTIONS,
     Session,
     SessionError,
     build_adapter_draft,
@@ -380,7 +382,10 @@ def validate_adapter(args: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def run_adapter_tool(
-    args: Mapping[str, Any], *, client: UiaClient | None = None
+    args: Mapping[str, Any],
+    *,
+    client: UiaClient | None = None,
+    config: Any = None,
 ) -> dict[str, Any]:
     text = args.get("yaml_text")
     tool = _as_text(args, "tool").strip()
@@ -405,24 +410,32 @@ def run_adapter_tool(
     except AdapterError as exc:
         return _fail(exc.code, str(exc))
 
-    runner = AdapterRunner(client or UiaClient(), adapter)
+    if client is None:
+        client = UiaClient(config or Config())
+    runner = AdapterRunner(client, adapter)
     return runner.run(tool, call_args)
 
 
 _IMPLEMENTATIONS: dict[str, Callable[..., dict[str, Any]]] = {
-    "read_session": lambda args, client=None: read_session(args),
-    "solidify_from_session": lambda args, client=None: solidify_from_session(args),
-    "validate_adapter": lambda args, client=None: validate_adapter(args),
-    "run_adapter_tool": lambda args, client=None: run_adapter_tool(args, client=client),
+    "read_session": lambda args, client=None, config=None: read_session(args),
+    "solidify_from_session": lambda args, client=None, config=None: solidify_from_session(args),
+    "validate_adapter": lambda args, client=None, config=None: validate_adapter(args),
+    "run_adapter_tool": lambda args, client=None, config=None: run_adapter_tool(
+        args, client=client, config=config
+    ),
 }
 
 
 def call_meta_tool(
-    name: str, args: Mapping[str, Any], *, client: UiaClient | None = None
+    name: str,
+    args: Mapping[str, Any],
+    *,
+    client: UiaClient | None = None,
+    config: Any = None,
 ) -> dict[str, Any]:
     """执行一个 meta 工具，永远返回统一信封（不抛异常给 MCP 层）。"""
     try:
-        return _IMPLEMENTATIONS[name](args, client=client)
+        return _IMPLEMENTATIONS[name](args, client=client, config=config)
     except KeyError:
         return _fail("UNKNOWN_TOOL", f"未知 meta 工具: {name}")
     except AdapterError as exc:
@@ -467,6 +480,10 @@ class SessionRecorder:
         client = self._client(config)
         envelope = run_tool(name, arguments, client=client)
         if not envelope.get("ok"):
+            return envelope
+        if name in NON_FLOW_ACTIONS:
+            # 探查动作（list_windows / inspect_window）不进 adapter，记下来只会
+            # 让 session 变吵、还会把步骤序号推偏（parametrize 按序号指认）。
             return envelope
 
         window = str(arguments.get("window") or "")

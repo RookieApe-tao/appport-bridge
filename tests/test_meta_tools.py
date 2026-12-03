@@ -1,4 +1,4 @@
-﻿"""meta 工具的离线测试：session 读取、固化、校验、回放，以及 MCP 侧录制。
+"""meta 工具的离线测试：session 读取、固化、校验、回放，以及 MCP 侧录制。
 
 这些测试不碰真机：session 与 adapter 都是临时文件，回放走 FakeBackend。
 覆盖的是 A1（meta 工具进 MCP 出口）与 A2（--record-file）两条链路。
@@ -363,7 +363,7 @@ def test_default_surface_exposes_primitives_and_meta():
 def test_surface_dispatches_meta_tool(monkeypatch):
     captured = {}
 
-    def fake_call(name, args, *, client=None):
+    def fake_call(name, args, *, client=None, config=None):
         captured.update(name=name, args=dict(args))
         return {"ok": True, "data": {"echo": name}}
 
@@ -467,8 +467,41 @@ def test_recorded_session_solidifies_into_runnable_adapter(tmp_path, fake_config
 def test_recorded_session_roundtrips_json(tmp_path, fake_config):
     recorder = SessionRecorder(tmp_path / "rec.json")
     recorder.client = _fake_client(fake_config)
-    recorder.call("list_windows", {}, fake_config)
+    recorder.call(
+        "set_text",
+        {"window": NOTEPAD, "text": "hi", "automation_id": "SaveButton"},
+        fake_config,
+    )
     raw = json.loads((tmp_path / "rec.json").read_text(encoding="utf-8"))
     assert raw["schema"]
     assert len(raw["steps"]) == 1
-    assert raw["steps"][0]["action"] == "list_windows"
+    assert raw["steps"][0]["action"] == "set_text"
+
+
+def test_recorded_session_skips_exploration_tools(tmp_path, fake_config):
+    """list_windows / inspect_window 是探查，不进 adapter，也不占步骤序号。"""
+    recorder = SessionRecorder(tmp_path / "rec.json")
+    recorder.client = _fake_client(fake_config)
+    recorder.call("list_windows", {}, fake_config)
+    recorder.call(
+        "set_text",
+        {"window": NOTEPAD, "text": "hi", "automation_id": "SaveButton"},
+        fake_config,
+    )
+    raw = json.loads((tmp_path / "rec.json").read_text(encoding="utf-8"))
+    assert [step["action"] for step in raw["steps"]] == ["set_text"]
+    # 只统计真正记账的步骤：探查动作既不进 session 也不计数。
+    assert recorder.steps == 1
+
+
+def test_recorded_click_tool_name_is_normalised(tmp_path, fake_config):
+    """MCP 工具名 click_control 要记成 adapter 的动作名 click。"""
+    recorder = SessionRecorder(tmp_path / "rec.json")
+    recorder.client = _fake_client(fake_config)
+    recorder.call(
+        "click_control",
+        {"window": NOTEPAD, "automation_id": "SaveButton"},
+        fake_config,
+    )
+    raw = json.loads((tmp_path / "rec.json").read_text(encoding="utf-8"))
+    assert raw["steps"][0]["action"] == "click"
