@@ -257,6 +257,11 @@ run_adapter_tool(yaml_text="<yaml>", tool="list_files", arguments_json="{\"path\
 5. **同名多窗口**：同进程多窗口（多标签页、多文档）时 `pid` 只能收敛到进程，仍可能歧义，
    要用 `window_title_contains` 再区分。
 6. **窗口标题会变**：把它写进 `target` 时用稳定片段，不要用完整标题（完整标题含文件名/查询词）。
+   标题完全没法用时，改用 `window_class`（7-Zip 的 `7-Zip::FM` 就是这种，与标题无关）。
+7. **没有 `press_key` 原语**：出口只暴露 5 个原语，`press_key` 只在 adapter 动作和
+   `UiaClient` 里。所以「地址栏敲完回车」这种操作，在录制阶段要么点对应的按钮
+   （7-Zip 是「打开」），要么在写 YAML 时手加 `press_key` 步。别在录制阶段找个不存在的
+   工具硬凑。
 
 ## 8. 一份可照抄的检查清单
 
